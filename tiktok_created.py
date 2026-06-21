@@ -420,8 +420,45 @@ def osint_pivots(data):
     if username:
         # Shown only when a snapshot actually exists (verified in probe_pivots).
         pivots.append(("Wayback", f"https://web.archive.org/web/*/tiktok.com/@{u}"))
+    uid = data.get("user_id")
+    if uid:
+        # The account's immutable numeric id. A @handle is cosmetic and can be
+        # changed; this id never does. Searching it pivots to references that
+        # survive a rename (some analytics mirrors key profiles by it). A search
+        # you run yourself, not an auto-result, so it lives with the finders.
+        pivots.append(("ID search", f"https://www.google.com/search?q=tiktok+{quote(str(uid), safe='')}"))
 
     return pivots
+
+
+def identity_anchor(data):
+    """The account's permanent fingerprint and rename history, read straight from
+    the profile JSON. TikTok's numeric user id and secUid never change, even when
+    the owner renames the @handle or the display name, so they anchor an account
+    across a rebrand, the one move that otherwise sheds a trail. Returns a list of
+    (label, value) facts, or [] for a non-account. uniqueIdModifyTime /
+    nickNameModifyTime are 0 when the name was never changed, a real timestamp when
+    it was, so a value greater than 0 is a certain 'this was renamed' signal."""
+    if not isinstance(data, dict) or data.get("type") != "account":
+        return []
+    facts = []
+    uid = data.get("user_id")
+    sec = _clean(str(data.get("sec_uid"))) if data.get("sec_uid") else None
+    if uid:
+        facts.append(("user ID", str(uid)))
+    if sec:
+        facts.append(("secUid", sec))
+
+    def when(x):
+        return f"{fmt(x)}  ·  {human_age(x)}" if isinstance(x, (int, float)) and x > 0 else None
+
+    handle_changed = when(data.get("unique_id_modify_time"))
+    if handle_changed:
+        facts.append(("@handle last changed", handle_changed))
+    name_changed = when(data.get("nick_name_modify_time"))
+    if name_changed:
+        facts.append(("display name changed", name_changed))
+    return facts
 
 
 # Only the account's own bio link is a "their link". Everything else osint_pivots
@@ -430,10 +467,44 @@ def osint_pivots(data):
 _THEIR_LINKS = {"Bio link"}
 
 
-# The one pivot still worth a network check before showing: Wayback, verified
-# through the availability API. Nothing else is probed, because a username merely
-# resolving on another site is not evidence it is the same person.
-_PROBE_LABELS = {"Wayback"}
+# Pivots worth a network check before showing. Wayback: verified through the
+# availability API. ID search: shown only when the immutable numeric id is actually
+# indexed somewhere, so it isn't offered as a dead-end search. Nothing else is
+# probed, because a username merely resolving on another site is not evidence it is
+# the same person.
+_PROBE_LABELS = {"Wayback", "ID search"}
+
+
+# Third-party TikTok analytics mirrors that index accounts by their numeric id.
+# A hit means the id is publicly referenced, so an ID search will actually surface
+# something; without one it's a dead end (true for most accounts that aren't public
+# figures), and the pivot is hidden rather than sending the user to an empty search.
+_ID_INDEX_HOSTS = (
+    "urlebird.com", "exolyt.com", "countik.com", "noxinfluencer.com",
+    "socialstats.io", "hypeauditor.com", "tokcount.com", "commentpicker.com",
+    "highsocial.com", "videosearch.io", "analisa.io", "tikbuddy.com",
+)
+
+
+def _stable_id_indexed(uid, session=None):
+    """True if the immutable numeric user id is publicly indexed by a TikTok
+    analytics mirror, the signal that searching it will actually surface references
+    (old handles, cross-posts) instead of nothing. Keyless DuckDuckGo search; on a
+    throttle or error it returns False, so a dead-end search is hidden, never shown
+    on a guess. The result hosts are only checked, never fetched, so no SSRF."""
+    if not uid:
+        return False
+    sess = session or new_session()
+    try:
+        r = sess.get("https://html.duckduckgo.com/html/", params={"q": f"tiktok {uid}"},
+                     timeout=10, headers={"User-Agent": UA})
+    except Exception:
+        return False
+    for raw in re.findall(r"uddg=([^&\"']+)", r.text):
+        host = _host_of(unquote(raw))
+        if any(host == h or host.endswith("." + h) for h in _ID_INDEX_HOSTS):
+            return True
+    return False
 
 
 # ----------------------------------------------------- link-in-bio expansion
@@ -1126,8 +1197,8 @@ def resolve_pivots(data, session=None):
         shared.append((label, url))
 
     for label, url, status in probed:
-        if label == "Wayback":
-            if status == "exists":               # never claim a 'none' we might be wrong about
+        if label in ("Wayback", "ID search"):
+            if status == "exists":               # only when it'll actually surface something
                 finders.append((label, url))
         elif label in _THEIR_LINKS:
             add_shared(label, url)
@@ -1237,6 +1308,11 @@ def probe_pivots(pivots, session=None):
                 if snap.get("url"):
                     return (label, snap["url"], "exists")
                 return (label, url, "missing")
+            if label == "ID search":
+                # Offer the stable-id search only when the id is actually indexed.
+                m = re.search(r"q=tiktok\+(\d+)", url)
+                uid = m.group(1) if m else None
+                return (label, url, "exists" if _stable_id_indexed(uid, sess) else "missing")
             # GET with the body streamed (never read) is more reliable across
             # these sites than HEAD, which some answer wrongly or reject.
             r = sess.get(url, timeout=6, allow_redirects=True, stream=True)
@@ -1358,6 +1434,13 @@ def print_pivots_plain(data, session=None):
     print(Fore.CYAN + "    🧭 OSINT pivots  " + Fore.WHITE + "(checking…)")
     finders, shared, web = resolve_pivots(data, session=session)
 
+    anchor = identity_anchor(data)
+    if anchor:
+        print(Fore.CYAN + "\n    Account fingerprint  "
+              + Fore.WHITE + "(permanent, survives @handle changes)")
+        for label, val in anchor:
+            print(Fore.WHITE + f"       {label:<22} {str(val).translate(_CTRL_BYTES)}")
+
     def show(group):
         for i, row in enumerate(group):
             label, url = row[0], row[1]
@@ -1452,7 +1535,7 @@ def save_reports(results, prefix):
                 f.write(f"  Likes          : {_count(d.get('likes'))}\n")
                 f.write(f"  Videos         : {_count(d.get('videos'))}\n")
                 f.write(f"  Bio            : {d.get('bio')}\n")
-                f.write(f"  User ID        : {d.get('user_id')}\n")
+                f.write(f"  User ID        : {_clean(d.get('user_id'))}\n")
             elif d.get("type") == "video":
                 f.write(f"  Video uploaded : {d.get('uploaded')}\n")
                 f.write(f"  (video id {d.get('video_id')})\n")
