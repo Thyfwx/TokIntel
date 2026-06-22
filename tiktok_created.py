@@ -475,25 +475,16 @@ _THEIR_LINKS = {"Bio link"}
 _PROBE_LABELS = {"Wayback", "ID search"}
 
 
-# Third-party TikTok analytics mirrors that index accounts by their numeric id.
-# A hit means the id is publicly referenced, so an ID search will actually surface
-# something; without one it's a dead end (true for most accounts that aren't public
-# figures), and the pivot is hidden rather than sending the user to an empty search.
-_ID_INDEX_HOSTS = (
-    "urlebird.com", "exolyt.com", "countik.com", "noxinfluencer.com",
-    "socialstats.io", "hypeauditor.com", "tokcount.com", "commentpicker.com",
-    "highsocial.com", "videosearch.io", "analisa.io", "tikbuddy.com",
-)
-
-
 def _stable_id_indexed(uid, session=None):
-    """True if the immutable numeric user id is publicly indexed by a TikTok
-    analytics mirror, the signal that searching it will actually surface references
-    (old handles, cross-posts) instead of nothing. Keyless DuckDuckGo search; on a
-    throttle or error it returns False, so a dead-end search is hidden, never shown
-    on a guess. The result hosts are only checked, never fetched, so no SSRF."""
+    """True if the immutable numeric user id is publicly indexed somewhere - a page
+    that actually carries the id in its URL (e.g. an analytics mirror's per-account
+    page), the signal that searching the id will surface references instead of
+    nothing. Keyless DuckDuckGo search; on a throttle or error it returns False, so a
+    dead-end search is hidden, never shown on a guess. The result URLs are only
+    string-checked, never fetched, so no SSRF."""
     if not uid:
         return False
+    uid = str(uid)
     sess = session or new_session()
     try:
         r = sess.get("https://html.duckduckgo.com/html/", params={"q": f"tiktok {uid}"},
@@ -501,8 +492,12 @@ def _stable_id_indexed(uid, session=None):
     except Exception:
         return False
     for raw in re.findall(r"uddg=([^&\"']+)", r.text):
-        host = _host_of(unquote(raw))
-        if any(host == h or host.endswith("." + h) for h in _ID_INDEX_HOSTS):
+        url = unquote(raw)
+        host = _host_of(url)
+        # A page that genuinely indexes THIS account carries the numeric id in its
+        # own URL. A mirror's generic landing page (which merely ranked for the
+        # query) does not, so requiring the id in the url rules out those false hits.
+        if uid in url and host != "tiktok.com" and host:
             return True
     return False
 
@@ -513,10 +508,11 @@ def _stable_id_indexed(uid, session=None):
 # can't steer the fetch at some other target. The links found on such a page
 # were put there by the owner, so they are real, not a same-name guess.
 _LINK_IN_BIO_HOSTS = {
-    "linktr.ee", "linktree.com", "beacons.ai", "beacons.page", "allmylinks.com",
+    "linktr.ee", "tr.ee", "linktree.com", "beacons.ai", "beacons.page", "allmylinks.com",
     "bio.link", "solo.to", "lnk.bio", "linkin.bio", "komi.io", "hoo.be",
     "snipfeed.co", "tap.bio", "milkshake.app", "shor.by", "stan.store",
     "carrd.co", "campsite.bio", "many.link", "pillar.io", "withkoji.com", "msha.ke",
+    "linkpop.com", "lit.link", "flow.page", "about.me",
 }
 
 # (The old host-noise list is gone: the reputable-platform allowlist in
@@ -543,6 +539,22 @@ _HOST_LABEL = {
     "linkedin.com": "LinkedIn", "kick.com": "Kick", "substack.com": "Substack",
     "roblox.com": "Roblox", "last.fm": "Last.fm", "chess.com": "Chess.com",
     "pastebin.com": "Pastebin",
+    # Creator-monetization / adult platforms. Surfaced ONLY when the person links
+    # them themselves (bio, link-in-bio), never guessed from a matching handle -
+    # people use different names on these, and a wrong guess would falsely tie an
+    # innocent person to an adult account.
+    "fansly.com": "Fansly", "manyvids.com": "ManyVids", "fanvue.com": "Fanvue",
+    "chaturbate.com": "Chaturbate", "pornhub.com": "PornHub", "clips4sale.com": "Clips4Sale",
+    "loyalfans.com": "LoyalFans", "justfor.fans": "JustForFans",
+}
+
+# A subset of the platforms above that must NEVER be surfaced from a same-handle
+# web search or existence probe, only from a link the person placed themselves. A
+# matching handle on one of these is not evidence the same person owns it, and a
+# false association here is uniquely harmful.
+_ADULT_HOSTS = {
+    "onlyfans.com", "fansly.com", "manyvids.com", "fanvue.com", "chaturbate.com",
+    "pornhub.com", "clips4sale.com", "loyalfans.com", "justfor.fans",
 }
 
 
@@ -733,6 +745,14 @@ def _is_content_not_account(host, path):
         return bool(re.search(r"/(posts|photos|videos|story\.php|permalink)", p))
     if host == "reddit.com":
         return "/comments/" in p                         # a thread, not the user
+    if host == "github.com":
+        # github.com/<user> is a profile; github.com/<user>/<repo> is a repo, not an
+        # account (and /orgs, /sponsors, etc. are site chrome).
+        return bool(re.match(r"^/[^/]+/.+", p) or re.match(r"^/(orgs|sponsors|topics|search)\b", p))
+    if host == "pornhub.com":
+        return not re.match(r"^/(model|pornstar|users)/", p)   # only creator pages are accounts
+    if host == "manyvids.com":
+        return not re.match(r"^/profile/", p)            # a clip page, not the profile
     return False
 
 
@@ -767,7 +787,7 @@ def _extract_destination_links(page, self_host):
             return
         if re.search(r"\.(?:css|js|png|jpe?g|svg|webp|gif|ico|woff2?|ttf|mp4|json|xml)(?:\?|#|$)", url, re.I):
             return
-        key = host + (urlparse(url).path or "").rstrip("/")
+        key = host + (urlparse(url).path or "").rstrip("/").lower()
         if key in seen:
             return
         seen.add(key)
@@ -886,6 +906,34 @@ _BIO_LABEL_PATTERNS = [
      "Twitch", "https://www.twitch.tv/{}"),
     (re.compile(r'(?:^|[\s|·•,/\-])twitter\s*[:@]+\s*@?([a-zA-Z0-9_]{2,15})', re.I),
      "X", "https://x.com/{}"),
+    # 'x: @handle' is common now, but a bare 'x' is too ambiguous, so require the @.
+    (re.compile(r'(?:^|[\s|·•,/\-])x\s*[:@]\s*@([a-zA-Z0-9_]{2,15})', re.I),
+     "X", "https://x.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])(?:telegram|tg)\s*[:@]+\s*@?([a-zA-Z0-9_]{4,32})', re.I),
+     "Telegram", "https://t.me/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])(?:facebook|fb)\s*[:@]+\s*@?([a-zA-Z0-9.]{3,40})', re.I),
+     "Facebook", "https://www.facebook.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])reddit\s*[:@]+\s*(?:u/)?@?([a-zA-Z0-9_\-]{3,20})', re.I),
+     "Reddit", "https://www.reddit.com/user/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])kick\s*[:@]+\s*@?([a-zA-Z0-9_]{3,25})', re.I),
+     "Kick", "https://kick.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])threads\s*[:@]+\s*@?([a-zA-Z0-9._]{2,30})', re.I),
+     "Threads", "https://www.threads.net/@{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])onlyfans\s*[:@]+\s*@?([a-zA-Z0-9._]{2,30})', re.I),
+     "OnlyFans", "https://onlyfans.com/{}"),
+    # 'of' alone is a common English word, so only take it when the handle is @-tagged.
+    (re.compile(r'(?:^|[\s|·•,/\-])of[:\s]*@([a-zA-Z0-9._]{2,30})', re.I),
+     "OnlyFans", "https://onlyfans.com/{}"),
+    # Adult / creator platforms named in bio text. Distinctive full names only, so no
+    # abbreviation false positives; surfaced because the owner declared them.
+    (re.compile(r'(?:^|[\s|·•,/\-])fansly\s*[:@]+\s*@?([a-zA-Z0-9._]{2,30})', re.I),
+     "Fansly", "https://fansly.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])fanvue\s*[:@]+\s*@?([a-zA-Z0-9._]{2,30})', re.I),
+     "Fanvue", "https://www.fanvue.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])chaturbate\s*[:@]+\s*@?([a-zA-Z0-9_]{2,30})', re.I),
+     "Chaturbate", "https://chaturbate.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])pornhub\s*[:@]+\s*@?([a-zA-Z0-9_\-]{2,30})', re.I),
+     "PornHub", "https://www.pornhub.com/model/{}"),
 ]
 
 # Words that follow a platform label but aren't a handle, so we don't turn
@@ -1190,7 +1238,7 @@ def resolve_pivots(data, session=None):
     finders, shared, seen = [], [], set()
 
     def add_shared(label, url):
-        key = _host_of(url) + (urlparse(url).path or "").rstrip("/")
+        key = _host_of(url) + (urlparse(url).path or "").rstrip("/").lower()
         if key in seen:
             return
         seen.add(key)
@@ -1215,7 +1263,7 @@ def resolve_pivots(data, session=None):
     candidates, cseen = [], set()
 
     def add_cand(label, url):
-        key = _host_of(url) + (urlparse(url).path or "").rstrip("/")
+        key = _host_of(url) + (urlparse(url).path or "").rstrip("/").lower()
         if key in seen or key in cseen:
             return
         cseen.add(key)
@@ -1247,7 +1295,13 @@ def resolve_pivots(data, session=None):
     for label, url in candidates:
         if url in verified:
             continue
-        key = _host_of(url) + (urlparse(url).path or "").rstrip("/")
+        # An adult / creator-monetization account is only ever shown when PROVEN
+        # theirs (it reached `verified` above via a backlink or cross-reference).
+        # A same-handle one that didn't prove out is dropped here, never floated as
+        # an unverified "maybe", so the tool can't falsely tie a namesake to it.
+        if _host_of(url) in _ADULT_HOSTS:
+            continue
+        key = _host_of(url) + (urlparse(url).path or "").rstrip("/").lower()
         if key in seen or key in wseen:
             continue
         wseen.add(key)
