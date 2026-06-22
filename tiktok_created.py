@@ -539,6 +539,10 @@ _HOST_LABEL = {
     "linkedin.com": "LinkedIn", "kick.com": "Kick", "substack.com": "Substack",
     "roblox.com": "Roblox", "last.fm": "Last.fm", "chess.com": "Chess.com",
     "pastebin.com": "Pastebin",
+    "gitlab.com": "GitLab", "keybase.io": "Keybase", "wattpad.com": "Wattpad",
+    "producthunt.com": "Product Hunt", "docker.com": "Docker Hub",
+    "myanimelist.net": "MyAnimeList", "goodreads.com": "Goodreads",
+    "fiverr.com": "Fiverr", "gravatar.com": "Gravatar", "slides.com": "Slides",
     # Creator-monetization / adult platforms. Surfaced ONLY when the person links
     # them themselves (bio, link-in-bio), never guessed from a matching handle -
     # people use different names on these, and a wrong guess would falsely tie an
@@ -981,7 +985,7 @@ def _search_handle_accounts(username, session=None):
     Best-effort: search engines throttle automated queries, and on a throttle this
     just returns nothing (never an error, never a fake), the rest of the pivots are
     unaffected."""
-    if not username:
+    if not username or username.lower() in _RESERVED_HANDLES:
         return []
     sess = session or new_session()
     norm = re.sub(r"[._\-]", "", username.lower())
@@ -1021,21 +1025,55 @@ def _search_handle_accounts(username, session=None):
 # same-handle existence check is meaningful. Instagram / X / Twitch / Reddit are
 # deliberately NOT here: they answer the same for a real and a fake name, so a hit
 # there would prove nothing.
+# Each platform here was empirically vetted: a known-real handle returns HTTP 200 and
+# two different junk handles do NOT, so a 200 is real evidence the account exists, not
+# a guess. Login-walled or soft-404 sites (Instagram, X, Threads, Reddit, Twitch,
+# Steam, Spotify, Telegram, Bluesky, ...) were tested and REJECTED because they answer
+# 200 for any name, which would falsely surface a namesake. The probe only ever keeps a
+# 200, so a 403/404/redirect is treated as "not found", never as the profile existing.
 _PROBE_PLATFORMS = [
-    ("YouTube",    "https://www.youtube.com/@{}"),
-    ("GitHub",     "https://github.com/{}"),
-    ("Snapchat",   "https://www.snapchat.com/add/{}"),
-    ("SoundCloud", "https://soundcloud.com/{}"),
-    ("Patreon",    "https://www.patreon.com/{}"),
-    ("Tumblr",     "https://www.tumblr.com/{}"),
-    ("Roblox",     "https://www.roblox.com/user.aspx?username={}"),
-    ("Linktree",   "https://linktr.ee/{}"),
-    ("Behance",    "https://www.behance.net/{}"),
-    ("Last.fm",    "https://www.last.fm/user/{}"),
-    ("Chess.com",  "https://www.chess.com/member/{}"),
-    ("Pastebin",   "https://pastebin.com/u/{}"),
-    ("Flickr",     "https://www.flickr.com/people/{}"),
+    ("YouTube",     "https://www.youtube.com/@{}"),
+    ("GitHub",      "https://github.com/{}"),
+    ("Snapchat",    "https://www.snapchat.com/add/{}"),
+    ("SoundCloud",  "https://soundcloud.com/{}"),
+    ("Patreon",     "https://www.patreon.com/{}"),
+    ("Tumblr",      "https://www.tumblr.com/{}"),
+    ("Roblox",      "https://www.roblox.com/user.aspx?username={}"),
+    ("Linktree",    "https://linktr.ee/{}"),
+    ("Behance",     "https://www.behance.net/{}"),
+    ("Last.fm",     "https://www.last.fm/user/{}"),
+    ("Chess.com",   "https://www.chess.com/member/{}"),
+    ("Pastebin",    "https://pastebin.com/u/{}"),
+    ("Flickr",      "https://www.flickr.com/people/{}"),
+    # Vetted additions. Each puts the handle under a DEDICATED profile namespace
+    # (/user/, /@, /u/, /profile/), so a 200 means a real user with that name, not a
+    # site route - bare-root templates (host/{handle}) were rejected because pages
+    # like github.com/about or goodreads.com/book also answer 200 and aren't people.
+    ("Wattpad",     "https://www.wattpad.com/user/{}"),
+    ("Product Hunt","https://www.producthunt.com/@{}"),
+    ("Docker Hub",  "https://hub.docker.com/u/{}"),
+    ("MyAnimeList", "https://myanimelist.net/profile/{}"),
 ]
+
+# Handles that are themselves a common site-route or generic word. No platform can
+# tell a real "@news" user from its own /news page, so for one of these we skip the
+# same-handle probes entirely rather than surface a pile of site pages as "accounts".
+# A normal personal handle (charlidamelio, thyfwx) is never in here, so real lookups
+# are untouched; this only spares the pathological word-handle case.
+_RESERVED_HANDLES = {
+    "about", "home", "help", "login", "signin", "signup", "register", "explore",
+    "settings", "search", "blog", "jobs", "careers", "team", "teams", "pricing",
+    "features", "contact", "support", "store", "shop", "user", "users", "admin",
+    "api", "app", "apps", "dashboard", "profile", "account", "accounts", "news",
+    "docs", "terms", "privacy", "security", "download", "downloads", "premium",
+    "pro", "plus", "new", "popular", "trending", "discover", "browse", "feed",
+    "notifications", "messages", "mail", "faq", "legal", "status", "developers",
+    "developer", "partners", "press", "media", "advertise", "ads", "brand",
+    "mobile", "web", "index", "main", "default", "test", "demo", "sample",
+    "example", "info", "logout", "signout", "auth", "oauth", "static", "assets",
+    "all", "public", "private", "official", "music", "art", "video", "photos",
+    "book", "list", "group", "quotes", "genres",
+}
 
 
 def _same_handle_probes(username, session=None):
@@ -1044,7 +1082,7 @@ def _same_handle_probes(username, session=None):
     hits (a distinctive handle is likely the person, a common one may be a namesake),
     shown in the 'same username elsewhere' group, never as confirmed accounts. The
     hosts are fixed platform domains, so there is no SSRF surface."""
-    if not username:
+    if not username or username.lower() in _RESERVED_HANDLES:
         return []
     sess = session or new_session()
     u = quote(username, safe="")
@@ -1053,14 +1091,18 @@ def _same_handle_probes(username, session=None):
     def check(item):
         label, url = item
         try:
-            r = sess.get(url, timeout=6, allow_redirects=True, stream=True)
+            r = sess.get(url, timeout=8, allow_redirects=True, stream=True)
             code = r.status_code
             r.close()
             return (label, url) if code == 200 else None
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cands)) as ex:
+    # Cap the concurrency so the probes go in a few small waves rather than one big
+    # burst. Firing all of them at once made a real account occasionally time out and
+    # vanish from one run to the next; a real 200 still confirms it, but the smaller
+    # bursts keep a genuine account from being missed on a fluke.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(cands))) as ex:
         return [r for r in ex.map(check, cands) if r]
 
 
