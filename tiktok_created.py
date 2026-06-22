@@ -543,6 +543,7 @@ _HOST_LABEL = {
     "producthunt.com": "Product Hunt", "docker.com": "Docker Hub",
     "myanimelist.net": "MyAnimeList", "goodreads.com": "Goodreads",
     "fiverr.com": "Fiverr", "gravatar.com": "Gravatar", "slides.com": "Slides",
+    "mastodon.social": "Mastodon", "rumble.com": "Rumble", "untappd.com": "Untappd",
     # Creator-monetization / adult platforms. Surfaced ONLY when the person links
     # them themselves (bio, link-in-bio), never guessed from a matching handle -
     # people use different names on these, and a wrong guess would falsely tie an
@@ -1031,9 +1032,16 @@ def _search_handle_accounts(username, session=None):
 # Steam, Spotify, Telegram, Bluesky, ...) were tested and REJECTED because they answer
 # 200 for any name, which would falsely surface a namesake. The probe only ever keeps a
 # 200, so a 403/404/redirect is treated as "not found", never as the profile existing.
+#
+# An entry is (label, check_url) or (label, check_url, display_url). The check_url is
+# requested; the display_url (when given) is what the user is shown. That split lets us
+# check a platform's clean JSON API - which 404s for a non-user and so can't be fooled
+# by a site route like github.com/about - while still linking to the human profile page.
 _PROBE_PLATFORMS = [
     ("YouTube",     "https://www.youtube.com/@{}"),
-    ("GitHub",      "https://github.com/{}"),
+    # GitHub and Chess.com are checked via their public APIs (route-immune: a non-user
+    # is a clean 404), then shown as the normal profile URL.
+    ("GitHub",      "https://api.github.com/users/{}", "https://github.com/{}"),
     ("Snapchat",    "https://www.snapchat.com/add/{}"),
     ("SoundCloud",  "https://soundcloud.com/{}"),
     ("Patreon",     "https://www.patreon.com/{}"),
@@ -1042,17 +1050,21 @@ _PROBE_PLATFORMS = [
     ("Linktree",    "https://linktr.ee/{}"),
     ("Behance",     "https://www.behance.net/{}"),
     ("Last.fm",     "https://www.last.fm/user/{}"),
-    ("Chess.com",   "https://www.chess.com/member/{}"),
+    ("Chess.com",   "https://api.chess.com/pub/player/{}", "https://www.chess.com/member/{}"),
     ("Pastebin",    "https://pastebin.com/u/{}"),
     ("Flickr",      "https://www.flickr.com/people/{}"),
     # Vetted additions. Each puts the handle under a DEDICATED profile namespace
-    # (/user/, /@, /u/, /profile/), so a 200 means a real user with that name, not a
-    # site route - bare-root templates (host/{handle}) were rejected because pages
-    # like github.com/about or goodreads.com/book also answer 200 and aren't people.
+    # (/user/, /@, /u/, /profile/) or a clean API, so a 200 means a real user with that
+    # name, not a site route - bare-root templates (host/{handle}) were rejected because
+    # pages like github.com/about or goodreads.com/book also answer 200 and aren't people.
     ("Wattpad",     "https://www.wattpad.com/user/{}"),
     ("Product Hunt","https://www.producthunt.com/@{}"),
     ("Docker Hub",  "https://hub.docker.com/u/{}"),
     ("MyAnimeList", "https://myanimelist.net/profile/{}"),
+    ("Gravatar",    "https://api.gravatar.com/v3/profiles/{}", "https://gravatar.com/{}"),
+    ("Mastodon",    "https://mastodon.social/@{}"),
+    ("Rumble",      "https://rumble.com/user/{}"),
+    ("Untappd",     "https://untappd.com/user/{}"),
 ]
 
 # Handles that are themselves a common site-route or generic word. No platform can
@@ -1086,15 +1098,18 @@ def _same_handle_probes(username, session=None):
         return []
     sess = session or new_session()
     u = quote(username, safe="")
-    cands = [(label, tmpl.format(u)) for label, tmpl in _PROBE_PLATFORMS]
+    # Each candidate is (label, url-to-check, url-to-show); the shown URL defaults to
+    # the checked one unless the entry gives a separate display URL (the API case).
+    cands = [(e[0], e[1].format(u), (e[2] if len(e) > 2 else e[1]).format(u))
+             for e in _PROBE_PLATFORMS]
 
     def check(item):
-        label, url = item
+        label, check_url, disp_url = item
         try:
-            r = sess.get(url, timeout=8, allow_redirects=True, stream=True)
+            r = sess.get(check_url, timeout=8, allow_redirects=True, stream=True)
             code = r.status_code
             r.close()
-            return (label, url) if code == 200 else None
+            return (label, disp_url) if code == 200 else None
         except Exception:
             return None
 
