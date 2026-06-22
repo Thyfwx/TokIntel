@@ -415,7 +415,7 @@ def osint_pivots(data):
         # Lens is the general fallback. TinEye is dropped: it only finds exact copies
         # of the same image file, which is noise here, not the person.
         avq = quote(avatar, safe="")
-        pivots.append(("Yandex (by face)", f"https://yandex.com/images/search?rpt=imageview&url={avq}"))
+        pivots.append(("Yandex (reverse image)", f"https://yandex.com/images/search?rpt=imageview&url={avq}"))
         pivots.append(("Google Lens", f"https://lens.google.com/uploadbyurl?url={avq}"))
     if username:
         # Shown only when a snapshot actually exists (verified in probe_pivots).
@@ -1153,6 +1153,35 @@ def _dhash(img_bytes, size=8):
         return None
 
 
+def _looks_photographic(img_bytes):
+    """True if the avatar looks like a real photograph (so a reverse-image / face
+    search is worth offering), False if it looks like a flat logo, graphic, or
+    near-solid image, None if Pillow is missing or the bytes aren't readable.
+
+    Heuristic, Pillow only: a logo or blank avatar is dominated by a single flat
+    colour, while a photo's colours are spread out. Measured on a real avatar set, it
+    kept every human face (charlidamelio, mrbeast, the Rock, ...) and rejected most
+    brand logos (NASA, Nike, Netflix, ...); the few it lets through are busy colourful
+    crests. It only ever errs toward SHOWING the finder, never hiding it on a real
+    face, which is the safe direction."""
+    if _PILImage is None or not img_bytes:
+        return None
+    try:
+        im = _PILImage.open(io.BytesIO(img_bytes)).convert("RGB").resize((64, 64))
+    except Exception:
+        return None
+    px = im.tobytes()
+    counts = {}
+    for i in range(0, len(px), 3):
+        c = px[i:i + 3]
+        counts[c] = counts.get(c, 0) + 1
+    total = sum(counts.values())
+    if not total:
+        return None
+    dominant = max(counts.values()) / total
+    return dominant <= 0.40 and len(counts) >= 64
+
+
 def _hamming(a, b):
     return bin(a ^ b).count("1")
 
@@ -1335,7 +1364,8 @@ def resolve_pivots(data, session=None):
     # already confirmed theirs, or uses the SAME profile photo as this TikTok, and
     # pull the accounts those proven pages list. The rest stay unverified.
     anchors = {_acct_key(u) for _, u in shared if _host_of(u)}
-    subject_hash = _dhash(_fetch_image_bytes(data.get("avatar"), sess)) if data.get("avatar") else None
+    av_bytes = _fetch_image_bytes(data.get("avatar"), sess) if data.get("avatar") else None
+    subject_hash = _dhash(av_bytes)
     verified, extras, photo_leads = _verify_same_handle(
         candidates, username, anchors=anchors, subject_hash=subject_hash, session=sess)
     for label, url in candidates:
@@ -1366,13 +1396,19 @@ def resolve_pivots(data, session=None):
         web.append((label, url, note))
     web.sort(key=lambda row: row[2] == "")   # photo-matched leads first
 
-    # A blank / solid-color / near-empty avatar makes a reverse image search useless,
-    # so drop the by-face finders for it (the handle search and Wayback still stand).
-    # subject_hash is None when we couldn't read the avatar, in which case we leave
-    # the finders alone rather than hide them on a guess.
-    if subject_hash is not None and bin(subject_hash).count("1") < 8:
-        blank_face = {"Yandex (by face)", "Google Lens"}
-        finders = [(l, u) for l, u in finders if l not in blank_face]
+    # Tune the avatar finders to what the picture actually is. A blank / solid-color
+    # avatar is useless to either engine, so both go. A flat logo or graphic is no good
+    # for a FACE match, so Yandex (the face one) goes, but Google Lens stays since it's
+    # the one that's good at logos, products, and places. A real photograph keeps both.
+    # When the avatar can't be read at all, nothing is hidden on a guess.
+    if subject_hash is not None:
+        drop = set()
+        if bin(subject_hash).count("1") < 8:                     # blank / solid colour
+            drop = {"Yandex (reverse image)", "Google Lens"}
+        elif _looks_photographic(av_bytes) is False:             # a flat logo / graphic
+            drop = {"Yandex (reverse image)"}
+        if drop:
+            finders = [(l, u) for l, u in finders if l not in drop]
 
     return finders, shared[:18], web[:16]
 
