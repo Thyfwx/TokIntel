@@ -61,17 +61,27 @@ def check_patch(patch: str) -> list[str]:
     findings = []
     name = None
     number = 0
+    # File headers ("--- a/x", "+++ b/x") only come between a "diff --git" line
+    # and the file's first hunk. Inside a hunk, an added line that starts with
+    # "++ " shows as "+++ " and must still be checked.
+    in_header = False
     for line in patch.splitlines():
-        if line.startswith("+++ "):
-            name = new_path(line)
+        if line.startswith("diff --git "):
+            in_header = True
+            name = None
             continue
         hunk = HUNK.match(line)
         if hunk:
+            in_header = False
             number = int(hunk.group(1))
+            continue
+        if in_header:
+            if line.startswith("+++ "):
+                name = new_path(line)
             continue
         if not source_path(name):
             continue
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+"):
             findings.extend(inspect_added(name, number, line[1:]))
             number += 1
         elif line.startswith(" "):

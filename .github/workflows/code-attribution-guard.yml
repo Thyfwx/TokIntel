@@ -22,8 +22,15 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 2
+          # Run the base branch's checker so a PR can't edit it to pass itself.
+          # Fall back to the PR's copy only for the PR that adds the checker.
+          if git cat-file -e "$BASE_SHA:scripts/check_code_attribution.py" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/check_code_attribution.py" > "$RUNNER_TEMP/check.py"
+          else
+            cp scripts/check_code_attribution.py "$RUNNER_TEMP/check.py"
+          fi
           {
             git diff --unified=0 --no-ext-diff --no-color "$BASE_SHA" "$HEAD_SHA"
             printf '\0'
             git log --format='%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00%x00' "$BASE_SHA..$HEAD_SHA"
-          } | python3 scripts/check_code_attribution.py
+          } | python3 "$RUNNER_TEMP/check.py"
