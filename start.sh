@@ -15,11 +15,14 @@ if [ ! -x "$PY" ]; then
     PY="$DIR/venv/bin/python"
 fi
 
-# Install pinned dependencies only if any are missing (requirements.txt lists
-# exact versions, so future PyPI churn or typo-squats can't slip in).
+# Install pinned dependencies when any is missing or not at its pinned version
+# (requirements.txt lists exact versions, so future PyPI churn or typo-squats
+# can't slip in, and a changed pin, such as a security bump, reaches an existing
+# venv on its next launch).
 "$PY" - <<'CHECK' 2>/dev/null || "$PY" -m pip install -q -r "$DIR/requirements.txt"
-import importlib.util as u, sys
-sys.exit(0 if all(u.find_spec(m) for m in ("requests", "colorama", "rich", "browser_cookie3", "PIL")) else 1)
+import importlib.metadata as m, sys
+pins = [l.split("#")[0].strip().split("==") for l in open("requirements.txt")]
+sys.exit(0 if all(m.version(n) == v for n, v in (p for p in pins if len(p) == 2)) else 1)
 CHECK
 
 "$PY" "$DIR/tiktok_ui.py" "$@"
