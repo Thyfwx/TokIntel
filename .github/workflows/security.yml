@@ -46,6 +46,8 @@ jobs:
           python -m pip install --upgrade pip pip-audit
           # Both files are always checked; the step fails if either has a finding.
           status=0
-          pip-audit -r requirements.txt --strict || status=1
+          # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 ImageMath overflow, no fixed version yet.
+          # TokIntel only uses PIL.Image, never ImageMath. Remove this ignore once a fixed Pillow ships.
+          pip-audit -r requirements.txt --strict --ignore-vuln CVE-2026-137940 || status=1
           pip-audit -r requirements-test.txt --strict --require-hashes --disable-pip || status=1
           exit "$status"
