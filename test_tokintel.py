@@ -7,6 +7,8 @@ so nothing is looked up over DNS. Run:
     python -m unittest test_tokintel -v
 """
 import ipaddress
+import os
+import re
 import socket
 import unittest
 from urllib.parse import urlparse
@@ -248,6 +250,23 @@ class TestSnowflakeAndClassify(unittest.TestCase):
         self.assertEqual(tk.classify("@tiktok"), ("user", "tiktok"))
         self.assertEqual(tk.classify("12345"), ("user", "12345"))   # small all-digit handle
         self.assertEqual(tk.classify("7000000000000000000")[0], "id")
+
+
+class TestLockFile(unittest.TestCase):
+    def test_test_lock_matches_requirements(self):
+        # requirements-test.txt is the hashed lock the workflow installs for these
+        # tests. Its top-level pins must not drift from what users install.
+        here = os.path.dirname(os.path.abspath(__file__))
+
+        def pins(name):
+            with open(os.path.join(here, name), encoding="utf-8") as fh:
+                found = re.findall(r"^([A-Za-z0-9._-]+)==([^\s\\]+)", fh.read(), re.M)
+            return {pkg.lower(): ver for pkg, ver in found}
+
+        wanted, locked = pins("requirements.txt"), pins("requirements-test.txt")
+        for pkg in ("requests", "colorama", "rich"):
+            self.assertIn(pkg, wanted)
+            self.assertEqual(locked.get(pkg), wanted[pkg], pkg)
 
 
 if __name__ == "__main__":

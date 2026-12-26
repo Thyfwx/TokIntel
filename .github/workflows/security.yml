@@ -30,10 +30,11 @@ jobs:
       - name: Byte-compile the sources
         run: python -m py_compile tiktok_created.py tiktok_ui.py
 
-      - name: Install runtime dependencies
-        # Prebuilt wheels only, so no package setup script runs during install.
+      - name: Install test dependencies
+        # Only what the tests import, from a hashed lock: prebuilt wheels only (no
+        # package setup script runs), and pip refuses any file whose hash differs.
         run: |
-          python -m pip install --only-binary :all: -r requirements.txt
+          python -m pip install --only-binary :all: --require-hashes -r requirements-test.txt
 
       - name: Run the offline test suite
         run: python -m unittest test_tokintel -v
@@ -43,4 +44,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           python -m pip install --upgrade pip pip-audit
-          pip-audit -r requirements.txt --strict
+          # Both files are always checked; the step fails if either has a finding.
+          status=0
+          pip-audit -r requirements.txt --strict || status=1
+          pip-audit -r requirements-test.txt --strict --require-hashes --disable-pip || status=1
+          exit "$status"
