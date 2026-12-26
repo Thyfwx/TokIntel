@@ -16,7 +16,9 @@ if not exist "venv\Scripts\python.exe" (
     )
 )
 
-venv\Scripts\python.exe -c "import importlib.util as u,sys;sys.exit(0 if all(u.find_spec(m) for m in ('requests','colorama','rich','browser_cookie3','PIL')) else 1)" 2>nul || venv\Scripts\python.exe -m pip install -q -r requirements.txt
+REM Install pinned dependencies when any is missing or not at its pinned version,
+REM so a changed pin (such as a security bump) reaches an existing venv.
+venv\Scripts\python.exe -c "import importlib.metadata as m,sys;pins=[l.split('#')[0].strip().split('==') for l in open('requirements.txt')];sys.exit(0 if all(m.version(n)==v for n,v in (p for p in pins if len(p)==2)) else 1)" 2>nul || venv\Scripts\python.exe -m pip install -q -r requirements.txt
 
 venv\Scripts\python.exe tiktok_ui.py %*
 pause
