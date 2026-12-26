@@ -12,7 +12,14 @@ TokIntel looks up a TikTok account from its username and tells you when it was c
 - Reads an account's creation date, followers, likes, bio, verified status and private status. Give it a username, an `@handle` or a profile URL.
 - Reads the upload time of a video from its URL or id.
 - Saves each run to `reports/` as JSON and TXT.
-- Optional pivots (`--osint`): the bio link, links from the account's own Linktree, Beacons, Carrd or personal site, and other accounts whose page links back to this TikTok profile. A link back suggests the accounts are connected; it doesn't prove one person runs both. It also checks the same username on GitHub, YouTube, Snapchat, SoundCloud, Patreon, Tumblr, Roblox, Linktree, Behance, Last.fm, Chess.com, Pastebin and Flickr. Those matches are marked unverified, since another person can own the same handle. A match that also uses the same profile photo is marked a strong lead. A photo can be copied, so treat it as a place to look, not proof.
+- Optional pivots (`--osint`), in four groups:
+  - **Account fingerprint.** The permanent user ID and secUid, which stay the same when the `@handle` changes, plus the date the handle or display name was last changed when TikTok reports one.
+  - **Links they share.** The bio link, links from the account's own Linktree, Beacons, Carrd or personal site, links and labelled handles written in the bio (such as `IG: @name`), and other accounts whose page links back to this TikTok profile. A link back suggests the accounts are connected; it doesn't prove one person runs both.
+  - **Same username elsewhere.** The same username checked on GitHub, YouTube, Snapchat, SoundCloud, Patreon, Tumblr, Roblox, Linktree, Behance, Last.fm, Chess.com, Pastebin, Flickr, Wattpad, Product Hunt, Docker Hub, MyAnimeList, Gravatar, Mastodon, Rumble and Untappd. Those matches are marked unverified, since another person can own the same handle. A match that also uses the same profile photo is marked a strong lead. A photo can be copied, so treat it as a place to look, not proof.
+  - **Searches you run yourself.** A web search of the handle, a reverse image search of the avatar (left out for a blank avatar, and Google Lens only for a flat logo), a Wayback snapshot when one exists, and a search of the user ID when it is indexed somewhere.
+
+  An adult site (OnlyFans, Fansly and similar) is listed only when the owner linked it themselves: the bio link, their link page, or a full link written in the bio. It is never listed from a matching username or photo.
+
 - Optional integrity flags (`--flags`): heuristic signs of bought followers, follow farms, fast growth and recent name changes. They're context, not accusations.
 
 More screenshots: [account lookup](assets/account.png), [pivots](assets/pivots.png), [integrity flags](assets/flags.png), [a locked account](assets/locked.png).
