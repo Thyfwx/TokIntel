@@ -33,4 +33,6 @@ jobs:
       - name: Audit pinned dependencies for known CVEs
         run: |
           python -m pip install --upgrade pip pip-audit
-          pip-audit -r requirements.txt --strict
+          # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 ImageMath overflow, no fixed version yet.
+          # TokIntel only uses PIL.Image, never ImageMath. Remove this ignore once a fixed Pillow ships.
+          pip-audit -r requirements.txt --strict --ignore-vuln CVE-2026-137940
