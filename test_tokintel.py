@@ -269,5 +269,255 @@ class TestLockFile(unittest.TestCase):
             self.assertEqual(locked.get(pkg), wanted[pkg], pkg)
 
 
+class _Net:
+    """A stand-in session that answers from a table and records every request."""
+
+    def __init__(self, status=None, text="", default=404):
+        self.status, self.text, self.default, self.urls = status or {}, text, default, []
+
+    def get(self, url, **kwargs):
+        self.urls.append(url)
+        resp = _Resp(self.status.get(url, self.default))
+        resp.text = self.text
+        return resp
+
+
+class TestBioTextAccounts(unittest.TestCase):
+    def found(self, bio):
+        return tk._accounts_from_bio_text(bio, _Net())
+
+    def test_these_ordinary_bios_give_no_account(self):
+        for bio in ("wife of @john_doe", "fan of @charlidamelio", "CEO of @brandname",
+                    "OF @someone", "proud mom of: @kid_account", "kick @bobby out",
+                    "part of the @team", "not on pornhub @someone", "onlyfans @someone",
+                    "onlyfans: https://example.org/x", "OnlyFans: @alice-smith",
+                    "fansly: no", "Nike x @athlete", "OnlyFans: FREE", "onlyfans: 50% off",
+                    "onlyfans: in bio", "no onlyfans: ever", "my ex's onlyfans: @jane_doe",
+                    "report fake onlyfans: @impersonator", "Mom / of: @my_kid",
+                    "wife, of: @john_doe", "I hate pornhub: @seriously",
+                    "onlyfans: @mar\u00eda", "IG: @jos\u00e9lopez",
+                    "https://gravatar.com/avatar/abc", "https://github.com/a/b",
+                    "https://www.pornhub.com/view_video.php?viewkey=1",
+                    "onlyfans: @mari\u0301a", "onlyfans: @alice@example.com",
+                    "onlyfans: @al\u0130ce", "OF: @mypage", "mom | of: @my_kid",
+                    "CEO\nof: @brandname", "onlyfans: @jane_doe is fake",
+                    "fansly: @scammer <- report", "onlyfans: @anna\u200dbell",
+                    "https://gravatar.com//avatar/abc", "onlyfans: @mypage",
+                    "gamer | Fansly: @mypage", "links\nonlyfans: @mypage",
+                    "NOT ME | onlyfans: @fake", "pornhub: @someone"):
+            self.assertEqual(self.found(bio), [], bio)
+
+    def test_no_bio_label_points_at_an_adult_site(self):
+        for _, _, tmpl in tk._BIO_LABEL_PATTERNS:
+            self.assertFalse(tk._is_adult_host(tk._host_of(tmpl)), tmpl)
+
+    def test_underscores_are_part_of_the_name(self):
+        self.assertEqual(self.found("IG: @_alice_"),
+                         [("Instagram", "https://instagram.com/_alice_")])
+        self.assertEqual(self.found("reddit: @alice-"),
+                         [("Reddit", "https://www.reddit.com/user/alice-")])
+        self.assertEqual(self.found("IG: @alice."), [("Instagram", "https://instagram.com/alice")])
+
+    def test_labels_the_owner_wrote_are_kept(self):
+        self.assertEqual(self.found("my page https://onlyfans.com/mypage."),
+                         [("OnlyFans", "https://onlyfans.com/mypage")])
+        self.assertEqual(self.found("kick: streamer1"),
+                         [("Kick", "https://kick.com/streamer1")])
+        self.assertEqual(self.found("x: @birdname"), [("X", "https://x.com/birdname")])
+        self.assertEqual(self.found("tg: @channel1"),
+                         [("Telegram", "https://t.me/channel1")])
+
+
+class TestLinkClassifying(unittest.TestCase):
+    def content(self, url):
+        return tk._is_content_not_account(tk._host_of(url), urlparse(url).path)
+
+    def test_pictures_repos_and_clips_are_not_accounts(self):
+        for url in ("https://secure.gravatar.com/avatar/0123abcd?s=96",
+                    "https://gravatar.com/avatar/0123abcd",
+                    "https://github.com/someone/project",
+                    "https://github.com/orgs/someone", "https://github.com//someone/project",
+                    "https://www.pornhub.com/view_video.php?viewkey=1",
+                    "https://de.pornhub.com/view_video.php?viewkey=1",
+                    "https://www.manyvids.com/Video/1/clip"):
+            self.assertTrue(self.content(url), url)
+
+    def test_profile_pages_are_accounts(self):
+        for url in ("https://gravatar.com/someone", "https://github.com/someone",
+                    "https://www.pornhub.com/model/someone",
+                    "https://www.manyvids.com/Profile/1/someone/"):
+            self.assertFalse(self.content(url), url)
+
+    def test_same_account_is_matched_by_name_not_by_letter_case(self):
+        self.assertEqual(tk._dedupe_key("https://www.youtube.com/@CharliDAmelio/"),
+                         tk._dedupe_key("https://youtube.com/@charlidamelio"))
+        self.assertNotEqual(tk._dedupe_key("https://www.youtube.com/channel/UCabC"),
+                            tk._dedupe_key("https://www.youtube.com/channel/UCABc"))
+        self.assertNotEqual(tk._dedupe_key("https://tr.ee/AbCd"), tk._dedupe_key("https://tr.ee/abcd"))
+        self.assertEqual(tk._dedupe_key("https://[::1"), "")
+        self.assertFalse(self.content("https://github.com/search-tools"))
+        self.assertTrue(self.content("https://github.com/search"))
+
+    def test_adult_gate_covers_subdomains_only(self):
+        for host in ("onlyfans.com", "onlyfans.com.", "m.onlyfans.com", "de.pornhub.com", "justfor.fans"):
+            self.assertTrue(tk._is_adult_host(host), host)
+        for host in ("notonlyfans.com", "onlyfans.com.example.org", "github.com", ""):
+            self.assertFalse(tk._is_adult_host(host), host)
+
+
+class TestSameHandleChecks(unittest.TestCase):
+    def test_site_words_are_never_checked(self):
+        net = _Net()
+        self.assertEqual(tk._same_handle_probes("About", net), [])
+        self.assertEqual(tk._search_handle_accounts("news", net), [])
+        self.assertEqual(net.urls, [])
+
+    def test_api_check_shows_the_profile_page_and_only_a_200_counts(self):
+        net = _Net({"https://api.github.com/users/somebody": 200,
+                    "https://www.youtube.com/@somebody": 403,
+                    "https://rumble.com/user/somebody": 200})
+        hits = tk._same_handle_probes("somebody", net)
+        self.assertEqual(sorted(hits), [("GitHub", "https://github.com/somebody"),
+                                        ("Rumble", "https://rumble.com/user/somebody")])
+        self.assertNotIn("https://github.com/somebody", net.urls)
+        self.assertEqual(len(net.urls), len(tk._PROBE_PLATFORMS))
+
+    def test_no_adult_site_is_ever_probed_by_handle(self):
+        for entry in tk._PROBE_PLATFORMS:
+            for url in entry[1:]:
+                self.assertFalse(tk._is_adult_host(tk._host_of(url)), url)
+
+    def test_id_search_needs_the_whole_id_in_a_result_url(self):
+        def page(*urls, code=200):
+            return _Net(text=" ".join(f'<a href="/l/?uddg={tk.quote(u, safe="")}&rut=1">'
+                                      for u in urls), default=code)
+        self.assertFalse(tk._stable_id_indexed(
+            934514, page("https://mirror.example/u/934514", code=429)))
+        self.assertFalse(tk._stable_id_indexed(934514, page("https://m.tiktok.com/x/934514")))
+        self.assertFalse(tk._stable_id_indexed(934514, page("https://mirror.example/s?q=934514")))
+        self.assertFalse(tk._stable_id_indexed(934514, page("https://mirror.example/ab934514cd")))
+        self.assertTrue(tk._stable_id_indexed(934514, page("https://mirror.example/u/934514")))
+        self.assertFalse(tk._stable_id_indexed(934514, page("https://mirror.example/u/19345140")))
+        self.assertFalse(tk._stable_id_indexed(934514, page("https://www.tiktok.com/x/934514")))
+        self.assertFalse(tk._stable_id_indexed(934514, page("https://mirror.example/home")))
+        self.assertFalse(tk._stable_id_indexed(None, page("https://mirror.example/u/934514")))
+
+
+class TestIdentityAnchor(unittest.TestCase):
+    def test_only_accounts_get_a_fingerprint(self):
+        self.assertEqual(tk.identity_anchor({"type": "video", "user_id": 5}), [])
+        self.assertEqual(tk.identity_anchor(None), [])
+
+    def test_rename_dates_show_only_when_set(self):
+        base = {"type": "account", "user_id": 934514, "sec_uid": "MS4w\x1b[31mAB"}
+        facts = dict(tk.identity_anchor({**base, "unique_id_modify_time": 0,
+                                         "nick_name_modify_time": None}))
+        self.assertEqual(facts, {"user ID": "934514", "secUid": "MS4w[31mAB"})
+        facts = dict(tk.identity_anchor({**base, "unique_id_modify_time": 1700000000}))
+        self.assertIn("2023", facts["@handle last changed"])
+        self.assertNotIn("display name changed", facts)
+
+    def test_impossible_dates_and_escape_bytes_are_left_out(self):
+        for bad in (True, 10 ** 100, float("inf"), float("nan"), -5, "1700000000"):
+            facts = dict(tk.identity_anchor({"type": "account", "user_id": "9\x1b[31m1",
+                                             "unique_id_modify_time": bad}))
+            self.assertEqual(facts, {"user ID": "9[31m1"}, repr(bad))
+
+
+class TestResolvePivotsAdultGate(unittest.TestCase):
+    """Whole-path check: an adult site only shows when the person linked it."""
+
+    def run_pivots(self, bio, candidates, prove_all=False, extras=()):
+        from unittest import mock
+        data = {"type": "account", "username": "somebody", "bio": bio}
+
+        def verify(cands, *args, **kwargs):
+            # The worst case: every candidate it is handed "proves out".
+            return ({u for _, u in cands} if prove_all else set()), list(extras), {}
+
+        with mock.patch.object(tk, "probe_pivots", return_value=[]), \
+             mock.patch.object(tk, "expand_link_in_bio", return_value=[]), \
+             mock.patch.object(tk, "_same_handle_probes", return_value=[]), \
+             mock.patch.object(tk, "_search_handle_accounts", return_value=candidates), \
+             mock.patch.object(tk, "_verify_same_handle", side_effect=verify):
+            _, shared, web = tk.resolve_pivots(data, session=_Net())
+        return [u for _, u in shared], [row[1] for row in web]
+
+    def test_adult_account_is_never_confirmed_from_a_same_handle_match(self):
+        cands = [("OnlyFans", "https://onlyfans.com/somebody"),
+                 ("Fansly", "https://m.fansly.com/somebody"),
+                 ("GitHub", "https://github.com/somebody")]
+        shared, web = self.run_pivots("just vibes", cands, prove_all=True)
+        self.assertEqual(shared, ["https://github.com/somebody"])
+        self.assertEqual(web, [])
+
+    def test_adult_account_listed_on_a_proven_page_is_not_carried_over(self):
+        extras = [("PornHub", "https://de.pornhub.com/model/other"),
+                  ("YouTube", "https://www.youtube.com/@other")]
+        shared, web = self.run_pivots(
+            "just vibes", [("GitHub", "https://github.com/somebody")],
+            prove_all=True, extras=extras)
+        self.assertEqual(shared, ["https://github.com/somebody",
+                                  "https://www.youtube.com/@other"])
+        self.assertEqual(web, [])
+
+    def test_unproven_same_handle_adult_account_is_dropped(self):
+        cands = [("OnlyFans", "https://onlyfans.com/somebody"),
+                 ("PornHub", "https://de.pornhub.com/model/somebody"),
+                 ("GitHub", "https://github.com/somebody")]
+        shared, web = self.run_pivots("just vibes", cands)
+        self.assertEqual(shared, [])
+        self.assertEqual(web, ["https://github.com/somebody"])
+
+    def test_adult_link_the_owner_pasted_in_the_bio_is_shown(self):
+        shared, web = self.run_pivots("mine: https://onlyfans.com/somebody", [])
+        self.assertEqual(shared, ["https://onlyfans.com/somebody"])
+        self.assertEqual(web, [])
+
+
+class TestAvatarFinders(unittest.TestCase):
+    """Which reverse image searches are offered for which kind of avatar."""
+
+    def finders(self, bits, photographic):
+        from unittest import mock
+        data = {"type": "account", "username": "somebody", "avatar": "https://cdn.example/a.jpg"}
+        probed = [("Yandex (reverse image)", "https://yandex.example/", "x"),
+                  ("Google Lens", "https://lens.example/", "x")]
+        with mock.patch.object(tk, "probe_pivots", return_value=probed), \
+             mock.patch.object(tk, "expand_link_in_bio", return_value=[]), \
+             mock.patch.object(tk, "_same_handle_probes", return_value=[]), \
+             mock.patch.object(tk, "_search_handle_accounts", return_value=[]), \
+             mock.patch.object(tk, "_verify_same_handle", return_value=(set(), [], {})), \
+             mock.patch.object(tk, "_fetch_image_bytes", return_value=b"img"), \
+             mock.patch.object(tk, "_dhash", return_value=bits), \
+             mock.patch.object(tk, "_looks_photographic", return_value=photographic):
+            found, _, _ = tk.resolve_pivots(data, session=_Net())
+        return [label for label, _ in found]
+
+    def test_photo_keeps_both_logo_keeps_lens_blank_keeps_neither(self):
+        busy = 0xFFFF
+        self.assertEqual(self.finders(busy, True), ["Yandex (reverse image)", "Google Lens"])
+        self.assertEqual(self.finders(busy, False), ["Google Lens"])
+        self.assertEqual(self.finders(0b111, True), [])
+        self.assertEqual(self.finders(None, False), ["Yandex (reverse image)", "Google Lens"])
+
+
+@unittest.skipIf(tk._PILImage is None, "Pillow is not installed")
+class TestLooksPhotographic(unittest.TestCase):
+    def png(self, paint):
+        import io
+        im = tk._PILImage.new("RGB", (64, 64))
+        im.putdata([paint(i) for i in range(64 * 64)])
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_flat_image_is_not_a_photo_and_a_varied_one_is(self):
+        self.assertIs(tk._looks_photographic(self.png(lambda i: (200, 30, 30))), False)
+        self.assertIs(tk._looks_photographic(
+            self.png(lambda i: (i % 256, (i * 7) % 256, (i // 16) % 256))), True)
+        self.assertIsNone(tk._looks_photographic(b"not an image"))
+
+
 if __name__ == "__main__":
     unittest.main()
