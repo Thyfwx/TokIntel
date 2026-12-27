@@ -604,7 +604,11 @@ def _dedupe_key(url):
         path = ""
     opaque = (host in ("tr.ee", "discord.gg")
               or re.search(r"/(channel|invite|artist)/", path.lower()))
-    return host + (path if opaque else path.lower())
+    key = host + (path if opaque else path.lower())
+    who = _acct_key(url)[1]
+    if "?" in who:                           # profile.php?id=..., user.aspx?username=...
+        key += who[who.index("?"):]
+    return key
 
 
 def _label_for_link(url):
@@ -926,7 +930,7 @@ def expand_link_in_bio(bio_link, session=None):
                 continue
             if hops >= 1 and _is_adult_host(dhost):
                 continue                         # adult links count from the first page only
-            key = dhost + (urlparse(dest).path or "").rstrip("/")
+            key = _dedupe_key(dest)
             if key not in seen_acct:
                 seen_acct.add(key)
                 out.append((_label_for_link(dest), dest))
@@ -1150,6 +1154,31 @@ _RESERVED_HANDLES = {
 }
 
 
+def _get_no_saved_login(sess, url, timeout, hops=4):
+    """GET that follows redirects by hand and returns the last response. The HTTP
+    library looks the host up in the user's ~/.netrc again on every redirect it
+    follows itself, so `auth=_no_auth` on the first request alone is not enough;
+    here it is passed on each hop, and no saved login goes to any of them."""
+    cur, r = url, None
+    for _ in range(hops + 1):
+        r = sess.get(cur, timeout=timeout, allow_redirects=False, stream=True, auth=_no_auth)
+        loc = None
+        if r.status_code in (301, 302, 303, 307, 308):
+            loc = (getattr(r, "headers", None) or {}).get("Location")
+        nxt = urljoin(cur, loc) if loc else ""
+        if not nxt.startswith(("http://", "https://")):
+            return r
+        r.close()
+        cur = nxt
+    return r
+
+
+def handle_checks_skipped(username):
+    """True when the automatic username checks do not run for this handle, because
+    it is a common site word (news, about) that would match pages, not people."""
+    return bool(username) and username.lower() in _RESERVED_HANDLES
+
+
 def _same_handle_probes(username, session=None):
     """Check the exact handle on the platforms that reliably 404 for a fake name and
     return the ones that resolve, as (label, url). These are UNVERIFIED same-handle
@@ -1168,7 +1197,7 @@ def _same_handle_probes(username, session=None):
     def check(item):
         label, check_url, disp_url = item
         try:
-            r = sess.get(check_url, timeout=8, allow_redirects=True, stream=True)
+            r = _get_no_saved_login(sess, check_url, timeout=8)
             code, final = r.status_code, getattr(r, "url", None)
             r.close()
             if code != 200:
@@ -1231,15 +1260,17 @@ def _dhash(img_bytes, size=8):
 def _is_flat_image(img_bytes):
     """True if the image is one flat colour (a blank or default avatar), False if it
     has any real detail, None if Pillow is missing or the bytes aren't readable.
-    Judged by how far the pixel brightness spreads, so a picture made of horizontal
+    Judged by how far each colour channel spreads, so a picture made of horizontal
     bands or a top to bottom fade is not mistaken for a blank one."""
     if _PILImage is None or not img_bytes:
         return None
     try:
-        px = _PILImage.open(io.BytesIO(img_bytes)).convert("L").resize((16, 16)).tobytes()
+        px = _PILImage.open(io.BytesIO(img_bytes)).convert("RGB").resize((16, 16)).tobytes()
     except Exception:
         return None
-    return bool(px) and max(px) - min(px) < 16
+    # Each colour channel on its own: red beside a green of the same brightness is
+    # two colours, and one solid colour is flat whatever the colour.
+    return bool(px) and all(max(px[c::3]) - min(px[c::3]) < 16 for c in range(3))
 
 
 def _looks_photographic(img_bytes):
@@ -1464,9 +1495,9 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
                          # "//" that itself starts an address, or as plain text that is
                          # not glued to anything that would make it part of another one.
                          # An unquoted attribute (href=https://...) is valid HTML too.
-                         r"(?:(?:(?<![A-Za-z0-9._%~\-/=?&#@])|(?<=\s)[\w:.\-]+=)https?://"
-                         r"|(?:(?<![A-Za-z0-9._%~\-/=?&#@:])|(?<=\s)[\w:.\-]+=)//"
-                         r"|(?<![A-Za-z0-9._%~\-/=?&#@]))"
+                         r"(?:(?:(?<![A-Za-z0-9._%~\-/=?&#@])|(?<=\s)[\w:.\-]+\s*=\s*)https?://"
+                         r"|(?:(?<![A-Za-z0-9._%~\-/=?&#@:])|(?<=\s)[\w:.\-]+\s*=\s*)//"
+                         r"|(?<![A-Za-z0-9._%~\-/=?&#@])(?<!/:))"
                          r"((?:[a-z0-9\-]+\.)*)tiktok\.com/@([\w.\-]+)",
                          text, re.I))
         if not proven:
@@ -1665,7 +1696,7 @@ def probe_pivots(pivots, session=None):
                 return (label, url, "exists" if _stable_id_indexed(uid, sess) else "missing")
             # GET with the body streamed (never read) is more reliable across
             # these sites than HEAD, which some answer wrongly or reject.
-            r = sess.get(url, timeout=6, allow_redirects=True, stream=True)
+            r = _get_no_saved_login(sess, url, timeout=6)
             code = r.status_code
             r.close()
             if code == 200:
@@ -1809,8 +1840,12 @@ def print_pivots_plain(data, session=None):
         show(web)
     elif data.get("username"):
         print(Fore.YELLOW + "\n    Same username elsewhere")
-        print(Fore.WHITE + "       checked the major platforms and a web search, "
-                          "nothing else found under this handle")
+        if handle_checks_skipped(data["username"]):
+            print(Fore.WHITE + "       not checked: this handle is a common site word, "
+                              "so the automatic username checks are skipped")
+        else:
+            print(Fore.WHITE + "       checked the major platforms and a web search, "
+                              "nothing else found under this handle")
     if finders:
         print(Fore.CYAN + "\n    Verify it's really them  "
               + Fore.WHITE + "(searches you run yourself, not auto-results)")

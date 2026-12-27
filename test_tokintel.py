@@ -274,10 +274,12 @@ class _Net:
 
     def __init__(self, status=None, text="", default=404, final=None):
         self.status, self.text, self.default, self.urls = status or {}, text, default, []
+        self.auths = []
         self.final = final or {}             # url asked for -> url the reply came from
 
     def get(self, url, **kwargs):
         self.urls.append(url)
+        self.auths.append(kwargs.get("auth"))
         resp = _Resp(self.status.get(url, self.default))
         resp.text = self.text
         resp.url = self.final.get(url, url)
@@ -373,7 +375,9 @@ class TestLinkClassifying(unittest.TestCase):
                      ("https://discord.com/invite/AbC", "https://discord.com/invite/abc"),
                      ("https://open.spotify.com/artist/AbC", "https://open.spotify.com/artist/abc"),
                      ("https://open.spotify.com/intl-de/artist/AbC",
-                      "https://open.spotify.com/intl-de/artist/abc")):
+                      "https://open.spotify.com/intl-de/artist/abc"),
+                     ("https://www.facebook.com/profile.php?id=111",
+                      "https://www.facebook.com/profile.php?id=222")):
             self.assertNotEqual(tk._dedupe_key(a), tk._dedupe_key(b), a)
         self.assertEqual(tk._dedupe_key("https://[::1"), "")
         self.assertFalse(self.content("https://github.com/search-tools"))
@@ -398,6 +402,8 @@ class TestSameHandleChecks(unittest.TestCase):
                     "https://www.youtube.com/@somebody": 403,
                     "https://rumble.com/user/somebody": 200})
         hits = tk._same_handle_probes("somebody", net)
+        # No saved login from the user's machine goes out with a username check.
+        self.assertTrue(net.auths and all(a is tk._no_auth for a in net.auths))
         self.assertEqual(sorted(hits), [("GitHub", "https://github.com/somebody"),
                                         ("Rumble", "https://rumble.com/user/somebody")])
         self.assertNotIn("https://github.com/somebody", net.urls)
@@ -565,6 +571,7 @@ class TestSameHandleChecks(unittest.TestCase):
                      'see example.org/www.tiktok.com/@alice',
                      '<a href="https://example.org//tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/go/https://tiktok.com/@alice">x</a>',
+                     '<a href="https://example.org/:tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/?href=https://tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/?next=https://tiktok.com/@alice">x</a>',
                      r'{"url":"https:\/\/example.org\/\/tiktok.com\/@alice"}',
@@ -581,6 +588,8 @@ class TestSameHandleChecks(unittest.TestCase):
                      '<a href="//m.tiktok.com/@alice">x</a>', "see https://www.tiktok.com/@alice",
                      "<a href=https://www.tiktok.com/@alice>x</a>",
                      "<a class=l href=//www.tiktok.com/@alice>x</a>",
+                     "<a href =https://www.tiktok.com/@alice>x</a>",
+                     "<a href = //www.tiktok.com/@alice>x</a>",
                      "<meta property=x content=https://www.tiktok.com/@alice>",
                      "<a data-url=//www.tiktok.com/@alice>x</a>",
                      r'"bio":"hi\ntiktok.com/@alice"', r"a\r\ntiktok.com/@alice", r"a\ttiktok.com/@alice",
@@ -735,7 +744,65 @@ class TestAvatarFinders(unittest.TestCase):
         self.assertEqual(self.finders(None, False), ["Yandex (reverse image)", "Google Lens"])
 
 
+class TestNoSavedLoginOnChecks(unittest.TestCase):
+    def test_a_redirected_check_never_carries_a_saved_login(self):
+        import io
+        import tempfile
+        import requests
+        from requests.adapters import BaseAdapter
+
+        seen = []
+
+        class Hop(BaseAdapter):
+            def send(self, request, **kwargs):
+                seen.append((request.url, request.headers.get("Authorization")))
+                resp = requests.Response()
+                resp.request, resp.url, resp.raw = request, request.url, io.BytesIO(b"")
+                if request.url.endswith("/start"):
+                    resp.status_code = 302
+                    resp.headers["Location"] = "https://other.example/end"
+                else:
+                    resp.status_code = 200
+                return resp
+
+            def close(self):
+                pass
+
+        with tempfile.NamedTemporaryFile("w", suffix=".netrc", delete=False) as f:
+            f.write("default login someone password something\n")
+        old = os.environ.get("NETRC")
+        os.environ["NETRC"] = f.name
+        try:
+            sess = requests.Session()
+            sess.mount("https://", Hop())
+            r = tk._get_no_saved_login(sess, "https://first.example/start", timeout=1)
+        finally:
+            os.unlink(f.name)
+            if old is None:
+                del os.environ["NETRC"]
+            else:
+                os.environ["NETRC"] = old
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.url, "https://other.example/end")
+        self.assertEqual([u for u, _ in seen],
+                         ["https://first.example/start", "https://other.example/end"])
+        self.assertEqual([a for _, a in seen], [None, None])
+
+
 class TestNestedLinkPages(unittest.TestCase):
+    def test_two_profiles_named_by_id_on_one_link_page_are_both_kept(self):
+        from unittest import mock
+        page = ('<a href="https://www.facebook.com/profile.php?id=111">a</a>'
+                '<a href="https://www.facebook.com/profile.php?id=222">b</a>')
+        with mock.patch.object(tk, "_fetch_public_html", side_effect=lambda u, _s: (u, page)):
+            urls = [u for _, u in tk.expand_link_in_bio("https://linktr.ee/alice", session=_Net())]
+        self.assertEqual(len([u for u in urls if "profile.php" in u]), 2)
+
+    def test_a_reserved_handle_is_reported_as_not_checked(self):
+        self.assertTrue(tk.handle_checks_skipped("About"))
+        self.assertFalse(tk.handle_checks_skipped("somebody"))
+        self.assertFalse(tk.handle_checks_skipped(""))
+
     def test_adult_links_count_from_the_first_page_only(self):
         from unittest import mock
         adult = sorted(tk._ADULT_HOSTS)[0]
@@ -776,6 +843,9 @@ class TestLooksPhotographic(unittest.TestCase):
         self.assertIs(tk._is_flat_image(
             self.png(lambda i: (255, 255, 255) if (i // 64) % 16 < 8 else (0, 0, 0))), False)
         self.assertIs(tk._is_flat_image(self.png(lambda i: ((i // 64) * 4,) * 3)), False)
+        # Red beside a green of the same brightness is two colours, not a blank.
+        self.assertIs(tk._is_flat_image(
+            self.png(lambda i: (255, 0, 0) if i % 64 < 32 else (0, 130, 0))), False)
         self.assertIsNone(tk._is_flat_image(b"not an image"))
 
 
