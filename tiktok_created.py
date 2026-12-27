@@ -595,14 +595,15 @@ def _host_of(url):
 def _dedupe_key(url):
     """Key for spotting the same account listed twice. Handles are matched without
     regard to case (/CharliDAmelio and /charlidamelio are one account), except an
-    opaque id such as YouTube's /channel/UC... or a tr.ee short link, where case
-    tells two apart."""
+    opaque id such as YouTube's /channel/UC..., a Spotify artist id, a Discord invite
+    code or a tr.ee short link, where case tells two apart."""
     host = _host_of(url)
     try:
         path = (urlparse(url).path or "").rstrip("/")
     except ValueError:                       # a malformed URL still gets a key
         path = ""
-    opaque = host == "tr.ee" or path.lower().startswith("/channel/")
+    opaque = (host in ("tr.ee", "discord.gg")
+              or re.search(r"/(channel|invite|artist)/", path.lower()))
     return host + (path if opaque else path.lower())
 
 
@@ -892,7 +893,8 @@ def expand_link_in_bio(bio_link, session=None):
     smart-link, ...) is read too, but only its links to recognized account
     platforms are kept, so an ordinary site's nav and press links aren't mistaken
     for accounts; and if it points at the owner's own link-in-bio page, that is
-    opened one more hop. A direct profile on a big platform (a YouTube or Instagram
+    opened one more hop. An adult site link is kept only from the first page: a
+    page further along may not be the owner's, and that is too thin for such a link. A direct profile on a big platform (a YouTube or Instagram
     bio link) is never scraped for "their other accounts", because such a page's
     links are the platform's own chrome, not the person's; it just stands as the
     one account they linked. Pages that hide links behind JavaScript yield nothing,
@@ -922,6 +924,8 @@ def expand_link_in_bio(bio_link, session=None):
             if _allow_listed_host(dhost) and hops < 2:
                 harvest(dest, hops + 1)          # follow a nested link-in-bio page
                 continue
+            if hops >= 1 and _is_adult_host(dhost):
+                continue                         # adult links count from the first page only
             key = dhost + (urlparse(dest).path or "").rstrip("/")
             if key not in seen_acct:
                 seen_acct.add(key)
@@ -1224,6 +1228,20 @@ def _dhash(img_bytes, size=8):
         return None
 
 
+def _is_flat_image(img_bytes):
+    """True if the image is one flat colour (a blank or default avatar), False if it
+    has any real detail, None if Pillow is missing or the bytes aren't readable.
+    Judged by how far the pixel brightness spreads, so a picture made of horizontal
+    bands or a top to bottom fade is not mistaken for a blank one."""
+    if _PILImage is None or not img_bytes:
+        return None
+    try:
+        px = _PILImage.open(io.BytesIO(img_bytes)).convert("L").resize((16, 16)).tobytes()
+    except Exception:
+        return None
+    return bool(px) and max(px) - min(px) < 16
+
+
 def _looks_photographic(img_bytes):
     """True if the avatar looks like a real photograph (so a reverse-image / face
     search is worth offering), False if it looks like a flat logo, graphic, or
@@ -1442,9 +1460,13 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
         proven = any(m.group(1).lower() in ("", "www.", "m.")
                      and m.group(2).lower().rstrip(".") == username.lower().rstrip(".")
                      for m in re.finditer(
-                         # The host must start the address: right after "//", or not
-                         # glued to anything that would make it part of another address.
-                         r"(?:(?<=//)|(?<![A-Za-z0-9._%~\-/=?&#@]))"
+                         # The host must start the address: after a scheme or a bare
+                         # "//" that itself starts an address, or as plain text that is
+                         # not glued to anything that would make it part of another one.
+                         # An unquoted attribute (href=https://...) is valid HTML too.
+                         r"(?:(?:(?<![A-Za-z0-9._%~\-/=?&#@])|(?<=\s)[\w:.\-]+=)https?://"
+                         r"|(?:(?<![A-Za-z0-9._%~\-/=?&#@:])|(?<=\s)[\w:.\-]+=)//"
+                         r"|(?<![A-Za-z0-9._%~\-/=?&#@]))"
                          r"((?:[a-z0-9\-]+\.)*)tiktok\.com/@([\w.\-]+)",
                          text, re.I))
         if not proven:
@@ -1584,7 +1606,7 @@ def resolve_pivots(data, session=None):
     # When the avatar can't be read at all, nothing is hidden on a guess.
     if subject_hash is not None:
         drop = set()
-        if bin(subject_hash).count("1") < 8:                     # blank / solid colour
+        if _is_flat_image(av_bytes):                             # blank / solid colour
             drop = {"Yandex (reverse image)", "Google Lens"}
         elif _looks_photographic(av_bytes) is False:             # a flat logo / graphic
             drop = {"Yandex (reverse image)"}

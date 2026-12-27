@@ -369,6 +369,12 @@ class TestLinkClassifying(unittest.TestCase):
         self.assertNotEqual(tk._dedupe_key("https://www.youtube.com/channel/UCabC"),
                             tk._dedupe_key("https://www.youtube.com/channel/UCABc"))
         self.assertNotEqual(tk._dedupe_key("https://tr.ee/AbCd"), tk._dedupe_key("https://tr.ee/abcd"))
+        for a, b in (("https://discord.gg/AbC", "https://discord.gg/abc"),
+                     ("https://discord.com/invite/AbC", "https://discord.com/invite/abc"),
+                     ("https://open.spotify.com/artist/AbC", "https://open.spotify.com/artist/abc"),
+                     ("https://open.spotify.com/intl-de/artist/AbC",
+                      "https://open.spotify.com/intl-de/artist/abc")):
+            self.assertNotEqual(tk._dedupe_key(a), tk._dedupe_key(b), a)
         self.assertEqual(tk._dedupe_key("https://[::1"), "")
         self.assertFalse(self.content("https://github.com/search-tools"))
         self.assertTrue(self.content("https://github.com/search"))
@@ -557,6 +563,11 @@ class TestSameHandleChecks(unittest.TestCase):
                      '<a href="https://my-tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/tiktok.com/@alice">x</a>',
                      'see example.org/www.tiktok.com/@alice',
+                     '<a href="https://example.org//tiktok.com/@alice">x</a>',
+                     '<a href="https://example.org/go/https://tiktok.com/@alice">x</a>',
+                     '<a href="https://example.org/?href=https://tiktok.com/@alice">x</a>',
+                     '<a href="https://example.org/?next=https://tiktok.com/@alice">x</a>',
+                     r'{"url":"https:\/\/example.org\/\/tiktok.com\/@alice"}',
                      r"example.org\u002Ftiktok.com/@alice", r"example.org\/tiktok.com/@alice",
                      '<a href="https://example.org/~tiktok.com/@alice">x</a>',
                      'https://example.org/?u=tiktok.com/@alice&x'):
@@ -567,6 +578,11 @@ class TestSameHandleChecks(unittest.TestCase):
                      '<a href="//m.tiktok.com/@alice?lang=en">x</a>',
                      "tiktok.com/@alice", "(tiktok.com/@alice)", "TikTok:tiktok.com/@alice",
                      "[tiktok.com/@alice]", "{tiktok.com/@alice}",
+                     '<a href="//m.tiktok.com/@alice">x</a>', "see https://www.tiktok.com/@alice",
+                     "<a href=https://www.tiktok.com/@alice>x</a>",
+                     "<a class=l href=//www.tiktok.com/@alice>x</a>",
+                     "<meta property=x content=https://www.tiktok.com/@alice>",
+                     "<a data-url=//www.tiktok.com/@alice>x</a>",
                      r'"bio":"hi\ntiktok.com/@alice"', r"a\r\ntiktok.com/@alice", r"a\ttiktok.com/@alice",
                      r"a\u000atiktok.com/@alice", r"\u003etiktok.com/@alice",
                      r"https:\/\/www.tiktok.com\/@alice", "links | tiktok.com/@alice",
@@ -692,7 +708,7 @@ class TestResolvePivotsAdultGate(unittest.TestCase):
 class TestAvatarFinders(unittest.TestCase):
     """Which reverse image searches are offered for which kind of avatar."""
 
-    def finders(self, bits, photographic):
+    def finders(self, bits, photographic, flat=False):
         from unittest import mock
         data = {"type": "account", "username": "somebody", "avatar": "https://cdn.example/a.jpg"}
         probed = [("Yandex (reverse image)", "https://yandex.example/", "x"),
@@ -704,6 +720,7 @@ class TestAvatarFinders(unittest.TestCase):
              mock.patch.object(tk, "_verify_same_handle", return_value=(set(), [], {})), \
              mock.patch.object(tk, "_fetch_image_bytes", return_value=b"img"), \
              mock.patch.object(tk, "_dhash", return_value=bits), \
+             mock.patch.object(tk, "_is_flat_image", return_value=flat), \
              mock.patch.object(tk, "_looks_photographic", return_value=photographic):
             found, _, _ = tk.resolve_pivots(data, session=_Net())
         return [label for label, _ in found]
@@ -712,8 +729,28 @@ class TestAvatarFinders(unittest.TestCase):
         busy = 0xFFFF
         self.assertEqual(self.finders(busy, True), ["Yandex (reverse image)", "Google Lens"])
         self.assertEqual(self.finders(busy, False), ["Google Lens"])
-        self.assertEqual(self.finders(0b111, True), [])
+        self.assertEqual(self.finders(busy, True, flat=True), [])
+        # A readable picture with few hash bits (bands, a fade) is not blank.
+        self.assertEqual(self.finders(0b111, True), ["Yandex (reverse image)", "Google Lens"])
         self.assertEqual(self.finders(None, False), ["Yandex (reverse image)", "Google Lens"])
+
+
+class TestNestedLinkPages(unittest.TestCase):
+    def test_adult_links_count_from_the_first_page_only(self):
+        from unittest import mock
+        adult = sorted(tk._ADULT_HOSTS)[0]
+        pages = {
+            "https://linktr.ee/alice": '<a href="https://about.me/alice">a</a>'
+                                       f'<a href="https://{adult}/first">b</a>',
+            "https://about.me/alice": f'<a href="https://{adult}/second">c</a>'
+                                      '<a href="https://github.com/alice">d</a>',
+        }
+        with mock.patch.object(tk, "_fetch_public_html",
+                               side_effect=lambda u, _s: (u, pages.get(u, ""))):
+            urls = [u for _, u in tk.expand_link_in_bio("https://linktr.ee/alice", session=_Net())]
+        self.assertIn(f"https://{adult}/first", urls)
+        self.assertIn("https://github.com/alice", urls)
+        self.assertNotIn(f"https://{adult}/second", urls)
 
 
 @unittest.skipIf(tk._PILImage is None, "Pillow is not installed")
@@ -731,6 +768,15 @@ class TestLooksPhotographic(unittest.TestCase):
         self.assertIs(tk._looks_photographic(
             self.png(lambda i: (i % 256, (i * 7) % 256, (i // 16) % 256))), True)
         self.assertIsNone(tk._looks_photographic(b"not an image"))
+
+    def test_only_a_one_colour_image_counts_as_blank(self):
+        self.assertIs(tk._is_flat_image(self.png(lambda i: (200, 30, 30))), True)
+        # Horizontal bands and a top to bottom fade have detail, though each row is
+        # one colour, which is what fooled the old bit count.
+        self.assertIs(tk._is_flat_image(
+            self.png(lambda i: (255, 255, 255) if (i // 64) % 16 < 8 else (0, 0, 0))), False)
+        self.assertIs(tk._is_flat_image(self.png(lambda i: ((i // 64) * 4,) * 3)), False)
+        self.assertIsNone(tk._is_flat_image(b"not an image"))
 
 
 if __name__ == "__main__":
