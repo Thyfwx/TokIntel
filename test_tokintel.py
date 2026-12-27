@@ -272,17 +272,28 @@ class TestLockFile(unittest.TestCase):
 class _Net:
     """A stand-in session that answers from a table and records every request."""
 
-    def __init__(self, status=None, text="", default=404):
+    def __init__(self, status=None, text="", default=404, final=None):
         self.status, self.text, self.default, self.urls = status or {}, text, default, []
+        self.final = final or {}             # url asked for -> url the reply came from
 
     def get(self, url, **kwargs):
         self.urls.append(url)
         resp = _Resp(self.status.get(url, self.default))
         resp.text = self.text
+        resp.url = self.final.get(url, url)
         return resp
 
 
 class TestBioTextAccounts(unittest.TestCase):
+    def setUp(self):
+        # A link written in a bio can be followed, which starts with a DNS lookup.
+        # Make every lookup fail here so these cases never touch the network.
+        def no_dns(*_args, **_kwargs):
+            raise socket.gaierror("no DNS in the offline tests")
+        real = socket.getaddrinfo
+        socket.getaddrinfo = no_dns
+        self.addCleanup(setattr, socket, "getaddrinfo", real)
+
     def found(self, bio):
         return tk._accounts_from_bio_text(bio, _Net())
 
@@ -297,6 +308,10 @@ class TestBioTextAccounts(unittest.TestCase):
                     "wife, of: @john_doe", "I hate pornhub: @seriously",
                     "onlyfans: @mar\u00eda", "IG: @jos\u00e9lopez",
                     "https://gravatar.com/avatar/abc", "https://github.com/a/b",
+                    "https://www.youtube.com/redirect?q=https://example.org",
+                    "https://www.youtube.com/about", "https://www.youtube.com/watch_videos?v=1",
+                    "https://www.youtube.com/subscription_center?add_user=x",
+                    "https://www.facebook.com/photos.php?id=1",
                     "https://www.pornhub.com/view_video.php?viewkey=1",
                     "onlyfans: @mari\u0301a", "onlyfans: @alice@example.com",
                     "onlyfans: @al\u0130ce", "OF: @mypage", "mom | of: @my_kid",
@@ -381,6 +396,205 @@ class TestSameHandleChecks(unittest.TestCase):
                                         ("Rumble", "https://rumble.com/user/somebody")])
         self.assertNotIn("https://github.com/somebody", net.urls)
         self.assertEqual(len(net.urls), len(tk._PROBE_PLATFORMS))
+
+    def test_api_check_that_ends_at_another_record_does_not_count(self):
+        ask = "https://api.github.com/users/oldname"
+        moved = _Net({ask: 200}, final={ask: "https://api.github.com/user/12345"})
+        self.assertEqual(tk._same_handle_probes("oldname", moved), [])
+        same = _Net({ask: 200}, final={ask: "https://api.github.com/users/OldName/"})
+        self.assertEqual(tk._same_handle_probes("oldname", same),
+                         [("GitHub", "https://github.com/oldname")])
+        # A name made of digits must not pass because a record id happens to equal it.
+        ask = "https://api.github.com/users/12345"
+        by_id = _Net({ask: 200}, final={ask: "https://api.github.com/user/12345"})
+        self.assertEqual(tk._same_handle_probes("12345", by_id), [])
+        elsewhere = _Net({ask: 200}, final={ask: "https://example.org/users/12345"})
+        self.assertEqual(tk._same_handle_probes("12345", elsewhere), [])
+        other_query = _Net({ask: 200}, final={ask: ask + "?id=9"})
+        self.assertEqual(tk._same_handle_probes("12345", other_query), [])
+        other_path = _Net({ask: 200}, final={ask: "https://api.github.com/orgs/12345"})
+        self.assertEqual(tk._same_handle_probes("12345", other_path), [])
+        # A reply that does not say where it came from cannot be checked, so it is no match.
+        unknown = _Net({ask: 200}, final={ask: None})
+        self.assertEqual(tk._same_handle_probes("12345", unknown), [])
+
+    def test_search_skips_content_pages_on_account_hosts(self):
+        def page(*urls):
+            return _Net(text=" ".join(f'<a href="/l/?uddg={tk.quote(u, safe="")}&rut=1">'
+                                      for u in urls), default=200)
+        self.assertEqual(tk._search_handle_accounts(
+            "avatar", page("https://gravatar.com/avatar/0123abcd")), [])
+        self.assertEqual(tk._search_handle_accounts(
+            "somebody", page("https://github.com/somebody/some-repo")), [])
+        self.assertEqual(tk._search_handle_accounts(
+            "somebody", page("https://gravatar.com/somebody", "https://github.com/somebody")),
+            [("Gravatar", "https://gravatar.com/somebody"),
+             ("GitHub", "https://github.com/somebody")])
+        # Real account pages the content rules must not drop.
+        self.assertEqual(tk._search_handle_accounts(
+            "somebody", page("https://www.youtube.com/somebody")),
+            [("YouTube", "https://www.youtube.com/somebody")])
+        self.assertEqual(tk._search_handle_accounts(
+            "videosbyme", page("https://www.facebook.com/videosbyme")),
+            [("Facebook", "https://www.facebook.com/videosbyme")])
+        self.assertEqual(tk._search_handle_accounts(
+            "watch", page("https://www.youtube.com/watch")), [])
+        self.assertEqual(tk._search_handle_accounts(
+            "watch_videos", page("https://www.youtube.com/watch_videos?v=1")), [])
+        self.assertEqual(tk._search_handle_accounts(
+            "some.body", page("https://www.youtube.com/somebody")), [])
+        self.assertEqual(tk._search_handle_accounts(
+            "somebody", page("https://www.youtube.com/somebody/videos")), [])
+
+    def test_account_key_tells_two_accounts_on_one_site_apart(self):
+        key = tk._acct_key
+        for a, b in (("https://hub.docker.com/u/alice", "https://hub.docker.com/u/bob"),
+                     ("https://www.wattpad.com/user/alice", "https://wattpad.com/user/bob"),
+                     ("https://myanimelist.net/profile/alice", "https://myanimelist.net/profile/bob"),
+                     ("https://rumble.com/user/alice", "https://rumble.com/user/bob"),
+                     ("https://untappd.com/user/alice", "https://untappd.com/user/bob"),
+                     ("https://www.last.fm/user/alice", "https://www.last.fm/user/bob"),
+                     ("https://youtube.com/channel/UCaaa", "https://youtube.com/channel/UCbbb"),
+                     ("https://open.spotify.com/user/alice", "https://open.spotify.com/user/bob"),
+                     ("https://bsky.app/profile/alice", "https://bsky.app/profile/bob"),
+                     ("https://www.roblox.com/users/111/profile", "https://www.roblox.com/users/222/profile"),
+                     ("https://music.apple.com/us/curator/a/1", "https://music.apple.com/us/artist/b/9"),
+                     ("https://www.roblox.com/user.aspx?username=alice",
+                      "https://www.roblox.com/user.aspx?username=bob"),
+                     ("https://facebook.com/profile.php?id=111", "https://www.facebook.com/profile.php?id=222"),
+                     ("https://alice.tumblr.com", "https://bob.tumblr.com/"),
+                     # Two naming systems on one site, and names that differ by a dot.
+                     ("https://youtube.com/user/alice", "https://youtube.com/@alice"),
+                     ("https://youtube.com/c/alice", "https://youtube.com/user/alice"),
+                     ("https://youtube.com/channel/UCabc", "https://youtube.com/channel/UCAbc"),
+                     ("https://youtube.com/@user", "https://youtube.com/@channel"),
+                     ("https://youtube.com/@alice", "https://youtube.com/alice"),
+                     ("https://github.com/alice/videos", "https://github.com/alice"),
+                     ("https://facebook.com/profile.php?username=a&id=111",
+                      "https://facebook.com/profile.php?username=a&id=222"),
+                     ("https://instagram.com/alice.php", "https://instagram.com/bob.php"),
+                     ("https://github.com/al.ice", "https://github.com/alice"),
+                     ("https://www.youtube.com/shorts/aaa", "https://www.youtube.com/shorts/bbb"),
+                     ("https://www.twitch.tv/videos/111", "https://www.twitch.tv/videos/222"),
+                     ("https://www.youtube.com/@alice/join", "https://www.youtube.com/@bob/join"),
+                     ("https://m.facebook.com/profile.php?id=111", "https://m.facebook.com/profile.php?id=222"),
+                     ("https://web.roblox.com/user.aspx?username=alice",
+                      "https://web.roblox.com/user.aspx?username=bob"),
+                     ("https://instagram.com/profile.php", "https://instagram.com/user.aspx"),
+                     ("https://music.youtube.com/@alice", "https://music.youtube.com/alice"),
+                     ("https://open.spotify.com/artist/AbCd", "https://open.spotify.com/artist/abCd"),
+                     ("https://discord.com/invite/AbC", "https://discord.com/invite/abc"),
+                     ("https://discord.gg/AbC", "https://discord.gg/abc"),
+                     ("https://instagram.com/al.ice", "https://instagram.com/alice")):
+            self.assertNotEqual(key(a), key(b), a)
+            self.assertTrue(key(a)[1] and key(b)[1], a)
+        # The same account written a little differently is still one account.
+        for a, b in (("https://github.com/Alice/", "https://www.github.com/alice"),
+                     ("https://www.youtube.com/@Alice", "https://youtube.com/@alice/"),
+                     ("https://reddit.com/u/alice", "https://www.reddit.com/user/Alice"),
+                     ("https://alice.tumblr.com", "https://alice.tumblr.com/"),
+                     ("https://alice.medium.com", "https://alice.medium.com/"),
+                     ("https://www.facebook.com/al.ice", "https://facebook.com/alice"),
+                     ("https://www.youtube.com/@alice/posts", "https://youtube.com/@alice"),
+                     ("https://www.youtube.com/@alice/podcasts", "https://youtube.com/@alice"),
+                     ("https://www.twitch.tv/alice/clips", "https://twitch.tv/alice"),
+                     ("https://www.youtube.com/@alice/join", "https://youtube.com/@alice"),
+                     ("https://www.youtube.com/channel/UCa/join", "https://youtube.com/channel/UCa"),
+                     ("https://www.twitch.tv/alice/home", "https://twitch.tv/alice"),
+                     ("https://alice.komi.io/", "https://ALICE.komi.io"),
+                     ("https://alice.etsy.com", "https://alice.etsy.com/"),
+                     ("https://hub.docker.com/u/alice?tab=repos", "https://hub.docker.com/u/alice"),
+                     ("https://www.roblox.com/users/111/profile", "https://www.roblox.com/users/111"),
+                     ("https://www.youtube.com/@alice/videos", "https://www.youtube.com/@alice"),
+                     ("https://x.com/@Alice", "https://x.com/alice"),
+                     ("https://facebook.com/profile.php?id=111&ref=share",
+                      "https://facebook.com/profile.php?sk=about&id=111")):
+            self.assertEqual(key(a), key(b), a)
+            self.assertTrue(key(a)[1], a)
+        # A path word is only special on the site that uses it.
+        self.assertEqual(key("https://github.com/model"), ("github.com", "model"))
+        self.assertEqual(key("https://github.com/u"), ("github.com", "u"))
+        # No account named: an empty handle, which callers never match on.
+        for url in ("https://hub.docker.com/u/", "https://x.com", "https://tumblr.com",
+                    "https://facebook.com/profile.php", "https://open.spotify.com/user",
+                    "https://facebook.com/profile.php?ref=share", "https://facebook.com/profile.php?id=",
+                    "https://facebook.com/photo.php?fbid=1", "https://facebook.com/watch.php?v=9",
+                    "https://www.youtube.com/user", "https://www.youtube.com/channel/",
+                    "https://help.tumblr.com", "https://support.bandcamp.com/",
+                    "https://open.substack.com", "https://hub.docker.com", "https://music.youtube.com/",
+                    "https://medium.com", "https://accounts.google.com",
+                    "http://[bad"):
+            self.assertEqual(key(url)[1], "", url)
+
+    def test_a_link_to_someone_elses_account_on_the_same_site_proves_nothing(self):
+        mine = "https://hub.docker.com/u/alice"
+        anchors = {tk._acct_key(mine)}
+        cand = [("GitHub", "https://github.com/alice")]
+        real = tk._fetch_public_html
+        self.addCleanup(setattr, tk, "_fetch_public_html", real)
+
+        def page_linking(url):
+            return lambda u, _sess: (u, f'<a href="{url}">docker</a>')
+
+        tk._fetch_public_html = page_linking("https://hub.docker.com/u/bob")
+        verified, extras, _ = tk._verify_same_handle(cand, "alice", anchors=anchors, session=_Net())
+        self.assertEqual((verified, extras), (set(), []))
+        tk._fetch_public_html = page_linking(mine)
+        verified, _, _ = tk._verify_same_handle(cand, "alice", anchors=anchors, session=_Net())
+        self.assertEqual(verified, {"https://github.com/alice"})
+        # A link that names no account never confirms, even against a like anchor.
+        bare = "https://hub.docker.com/u/"
+        tk._fetch_public_html = page_linking(bare)
+        verified, _, _ = tk._verify_same_handle(
+            cand, "alice", anchors={tk._acct_key(bare)}, session=_Net())
+        self.assertEqual(verified, set())
+        # A backlink to a TikTok name that only looks alike is not this account.
+        tk._fetch_public_html = lambda u, _s: (u, '<a href="https://www.tiktok.com/@al.ice">tt</a>')
+        verified, _, _ = tk._verify_same_handle(cand, "alice", anchors=set(), session=_Net())
+        self.assertEqual(verified, set())
+        for text in ('<a href="https://nottiktok.com/@alice">x</a>',
+                     '<a href="https://evil.tiktok.com/@alice">x</a>',
+                     '<a href="https://my-tiktok.com/@alice">x</a>',
+                     '<a href="https://example.org/tiktok.com/@alice">x</a>',
+                     'see example.org/www.tiktok.com/@alice',
+                     r"example.org\u002Ftiktok.com/@alice", r"example.org\/tiktok.com/@alice",
+                     '<a href="https://example.org/~tiktok.com/@alice">x</a>',
+                     'https://example.org/?u=tiktok.com/@alice&x'):
+            tk._fetch_public_html = lambda u, _s, text=text: (u, text)
+            verified, _, _ = tk._verify_same_handle(cand, "alice", anchors=set(), session=_Net())
+            self.assertEqual(verified, set(), text)
+        for text in ('my tiktok is tiktok.com/@Alice.', '<a href="https://www.tiktok.com/@alice">x</a>',
+                     '<a href="//m.tiktok.com/@alice?lang=en">x</a>',
+                     "tiktok.com/@alice", "(tiktok.com/@alice)", "TikTok:tiktok.com/@alice",
+                     "[tiktok.com/@alice]", "{tiktok.com/@alice}",
+                     r'"bio":"hi\ntiktok.com/@alice"', r"a\r\ntiktok.com/@alice", r"a\ttiktok.com/@alice",
+                     r"a\u000atiktok.com/@alice", r"\u003etiktok.com/@alice",
+                     r"https:\/\/www.tiktok.com\/@alice", "links | tiktok.com/@alice",
+                     "\u2022tiktok.com/@alice", "\u201ctiktok.com/@alice\u201d",
+                     "<p>http://tiktok.com/@alice</p>"):
+            tk._fetch_public_html = lambda u, _s, text=text: (u, text)
+            verified, _, _ = tk._verify_same_handle(cand, "alice", anchors=set(), session=_Net())
+            self.assertEqual(verified, {"https://github.com/alice"}, text)
+        # Sites with other address shapes: someone else's account never confirms.
+        for anchor, linked in (
+                ("https://open.spotify.com/user/alice", "https://open.spotify.com/user/bob"),
+                ("https://bsky.app/profile/alice", "https://bsky.app/profile/bob"),
+                ("https://www.roblox.com/users/111/profile", "https://www.roblox.com/users/222/profile"),
+                ("https://music.apple.com/us/curator/a/1", "https://music.apple.com/us/artist/b/9")):
+            tk._fetch_public_html = page_linking(linked)
+            verified, _, _ = tk._verify_same_handle(
+                cand, "alice", anchors={tk._acct_key(anchor)}, session=_Net())
+            self.assertEqual(verified, set(), linked)
+        # An account that lives on its own subdomain still confirms.
+        tk._fetch_public_html = page_linking("https://alice.tumblr.com/")
+        verified, _, _ = tk._verify_same_handle(
+            cand, "alice", anchors={tk._acct_key("https://alice.tumblr.com")}, session=_Net())
+        self.assertEqual(verified, {"https://github.com/alice"})
+        # The other naming system on the same site is a different account.
+        tk._fetch_public_html = page_linking("https://www.youtube.com/user/alice")
+        verified, _, _ = tk._verify_same_handle(
+            cand, "alice", anchors={tk._acct_key("https://www.youtube.com/@alice")}, session=_Net())
+        self.assertEqual(verified, set())
 
     def test_no_adult_site_is_ever_probed_by_handle(self):
         for entry in tk._PROBE_PLATFORMS:

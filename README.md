@@ -20,6 +20,8 @@ TokIntel looks up a TikTok account from its username and tells you when it was c
 
   An adult site (OnlyFans, Fansly and similar) is listed only when the owner linked it themselves: the bio link, their link page, or a full link written in the bio. It is never listed from a matching username or photo.
 
+  What these lookups send out: the tool itself searches DuckDuckGo for the handle and for the user ID, checks the username on the platforms above, asks the Wayback Machine about the profile, opens the bio link, links written in the bio, the link pages those lead to and the pages it is checking as possible matches, and downloads the avatar and those pages' profile pictures to compare them. Those services see the handle, the ID or the request even when nothing is shown for them. The pivot links menu in the interactive screen runs the same lookups.
+
 - Optional integrity flags (`--flags`): heuristic signs of bought followers, follow farms, fast growth and recent name changes. They're context, not accusations.
 
 More screenshots: [account lookup](assets/account.png), [pivots](assets/pivots.png), [integrity flags](assets/flags.png), [a locked account](assets/locked.png).

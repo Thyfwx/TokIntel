@@ -782,7 +782,7 @@ def _is_content_not_account(host, path):
     if host in ("x.com", "twitter.com"):
         return "/status/" in p                           # a tweet, not the account
     if host == "facebook.com":
-        return bool(re.search(r"/(posts|photos|videos|story\.php|permalink)", p))
+        return bool(re.search(r"/(posts|photos|videos|permalink)(/|\.php|$)|/story\.php", p))
     if host == "reddit.com":
         return "/comments/" in p                         # a thread, not the user
     if host == "github.com":
@@ -1049,7 +1049,18 @@ def _search_handle_accounts(username, session=None):
         # substring, so "alex" can't match "alexander".
         if host == "tiktok.com" or not _is_account_host(host):
             return
+        # A single piece of content (a video, a repo, an embedded avatar image) is
+        # not an account page, even when its first path segment equals the handle.
         segs = [s for s in (urlparse(url).path or "").lower().lstrip("/").split("/") if s]
+        # youtube.com/NAME is an older channel address. It is let through here only,
+        # where that one segment must equal the handle being searched.
+        old_channel = (host == "youtube.com" and len(segs) == 1
+                       and segs[0] == username.lower()               # the exact name
+                       and re.fullmatch(r"[a-z0-9]+", segs[0])       # those names are plain
+                       and segs[0] not in ("watch", "playlist", "shorts", "results", "feed",
+                                           "embed", "live", "redirect", "about"))
+        if not old_channel and _is_content_not_account(host, urlparse(url).path):
+            return
         cand = segs[0].lstrip("@") if segs else ""
         if not cand or re.sub(r"[._\-]", "", cand) != norm:
             return
@@ -1154,9 +1165,22 @@ def _same_handle_probes(username, session=None):
         label, check_url, disp_url = item
         try:
             r = sess.get(check_url, timeout=8, allow_redirects=True, stream=True)
-            code = r.status_code
+            code, final = r.status_code, getattr(r, "url", None)
             r.close()
-            return (label, disp_url) if code == 200 else None
+            if code != 200:
+                return None
+            # An API lookup (the entries with a separate display URL) must be answered
+            # from the address that was asked for. If the API redirected to some other
+            # record, the answer is about a different account, not this name.
+            if check_url != disp_url:
+                if not isinstance(final, str):
+                    return None              # no final address to check: not a match
+                asked, got = urlparse(check_url), urlparse(final)
+                if ((got.hostname or "").lower() != (asked.hostname or "").lower()
+                        or got.path.rstrip("/").lower() != asked.path.rstrip("/").lower()
+                        or got.query != asked.query):
+                    return None
+            return (label, disp_url)
         except Exception:
             return None
 
@@ -1279,12 +1303,102 @@ def _og_image(page):
     return html.unescape(m.group(1)) if m else None
 
 
+# Path words that introduce an account name on these sites (hub.docker.com/u/NAME).
+# A link that stops at the word itself (hub.docker.com/u) names nobody.
+_ACCT_NAMESPACES = {
+    "docker.com": {"u"}, "wattpad.com": {"user"}, "myanimelist.net": {"profile"},
+    "rumble.com": {"user", "c"}, "untappd.com": {"user"}, "last.fm": {"user"},
+    "pastebin.com": {"u"}, "flickr.com": {"people", "photos"}, "chess.com": {"member"},
+    "snapchat.com": {"add"}, "reddit.com": {"user", "u"},
+    "youtube.com": {"channel", "c", "user"}, "linkedin.com": {"in", "company"},
+    "pornhub.com": {"model", "pornstar", "users"}, "manyvids.com": {"profile"},
+    "spotify.com": {"user", "artist"}, "bsky.app": {"profile"}, "roblox.com": {"users"},
+    "facebook.com": {"people"}, "discord.com": {"invite"}, "paypal.com": {"paypalme"},
+    "gofundme.com": {"f"},
+}
+
+# Sites where the account is the subdomain (alice.tumblr.com), so an empty path
+# still names somebody.
+# Subdomains of those sites that are the site's own pages, not somebody's account.
+_SERVICE_SUBDOMAINS = {"www", "m", "hub", "music", "web", "accounts", "login", "store",
+                       "shop", "play", "apps", "mobile", "en", "help", "support", "staff", "status", "open", "blog",
+                       "api", "app", "assets", "media", "cdn", "about", "engineering",
+                       "daily", "docs", "developers", "on", "reader"}
+# Sites where everything after the account part of the path is a tab or item of
+# that account: youtube.com/@name/videos, /@name/join and twitch.tv/name/clips are
+# all the account itself. Only listed sites, because elsewhere a second segment is
+# something else (github.com/name/videos is a repository).
+# The words are that site's own pages, which are not accounts and keep their path.
+_ACCT_TABBED_HOSTS = {
+    "youtube.com": {"watch", "playlist", "shorts", "live", "results", "feed", "embed",
+                    "redirect", "hashtag", "clip", "post"},
+    "twitch.tv": {"videos", "directory", "clip", "collections", "p"},
+    "roblox.com": {"games", "catalog", "groups", "communities", "library", "bundles"},
+}
+
+
 def _acct_key(url):
-    """A loose identity key for an account URL, (host, normalized handle), so the
-    same account written slightly differently still matches across sources."""
+    """Identity key for an account URL, (host, handle), used to tell whether two
+    links are the same account. The handle is the whole path, lowercased (a channel
+    id or invite code keeps its case), without a trailing slash, a tab of the page
+    (/videos, /profile) or a leading @. Using the whole path means two accounts on
+    one site get different keys whatever shape that site's addresses take, and a
+    shape this does not know simply fails to match. A page named by a query keeps
+    the part that names the account (?id=, ?username=). The handle is "" when the
+    URL names no account; callers must never match on that."""
     host = _host_of(url)
-    segs = [s for s in (urlparse(url).path or "").lower().lstrip("/").split("/") if s]
-    handle = re.sub(r"[._\-@]", "", segs[0]) if segs else ""
+    try:
+        parts = urlparse(url)
+        raw = [s for s in (parts.path or "").split("/") if s]
+    except ValueError:                       # a malformed URL names no account
+        return (host, "")
+    segs = [s.lower() for s in raw]
+    if not segs:
+        # alice.tumblr.com, alice.medium.com: the subdomain is the account, and it is
+        # already in host. A bare site root, or a service subdomain, names nobody.
+        labels = host.split(".")
+        named = len(labels) >= 3 and labels[0] not in _SERVICE_SUBDOMAINS
+        return (host, "/" if named else "")
+    words = next((w for h, w in _ACCT_NAMESPACES.items()
+                  if host == h or host.endswith("." + h)), ())
+    spaced = segs[0] in words and not segs[0].startswith("@")
+    pages = next((w for h, w in _ACCT_TABBED_HOSTS.items()
+                  if host == h or host.endswith("." + h)), None)
+    if pages is not None and segs[0] not in pages:
+        n = 2 if spaced else 1
+        segs, raw = segs[:n], raw[:n]        # drop the tabs of the account page
+    if segs[0].startswith("@"):
+        # /@user is a handle, never a path word. YouTube keeps the @, because
+        # youtube.com/@name and the older youtube.com/name can be two channels.
+        if not (host == "youtube.com" or host.endswith(".youtube.com")):
+            segs[0] = segs[0].lstrip("@")
+    elif spaced:
+        if len(segs) < 2:
+            return (host, "")                # the path word alone names nobody
+        if segs[0] in ("channel", "invite", "artist"):
+            segs[1] = raw[1]                 # an id or invite code is case sensitive
+        if segs[0] == "u" and "user" in words:
+            segs[0] = "user"                 # reddit: /u/NAME is /user/NAME
+    if host == "discord.gg":
+        segs[0] = raw[0]                     # an invite code is case sensitive
+    if (len(segs) == 1 and (host == "facebook.com" or host.endswith(".facebook.com"))
+            and not segs[0].endswith(".php")):
+        segs[0] = segs[0].replace(".", "")   # Facebook ignores dots in a profile name
+    handle = "/".join(segs)
+    if not handle:
+        return (host, "")
+    # Two pages name the account in the query, not the path. Only the parameter that
+    # names it counts; a tracking parameter such as ?ref=share names nobody.
+    param = next((q for h, page, q in (("facebook.com", "profile.php", "id"),
+                                       ("roblox.com", "user.aspx", "username"))
+                  if segs[-1] == page and (host == h or host.endswith("." + h))), None)
+    if param:
+        who = re.search(rf"(?:^|&){param}=([^&#]+)", parts.query or "", re.I)
+        if not who:
+            return (host, "")
+        handle += "?" + param + "=" + who.group(1).lower()
+    elif segs[-1].endswith((".php", ".aspx")) and parts.query:
+        return (host, "")                    # some other page that takes its subject from the query
     return (host, handle)
 
 
@@ -1309,7 +1423,6 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
     if not (candidates and username):
         return set(), [], set()
     sess = session or new_session()
-    norm = re.sub(r"[._\-]", "", username.lower())
     anchors = anchors or set()
     verified, extras, photo_leads = set(), [], set()
 
@@ -1319,10 +1432,24 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
         if not page:
             return None
         urls = _extract_destination_links(page, _host_of(final or url))
-        proven = any(re.sub(r"[._\-]", "", m.group(1).lower()) == norm        # backlinks TikTok
-                     for m in re.finditer(r"tiktok\.com/@([\w.\-]+)", page, re.I))
+        # The backlink must name this exact account: al.ice and alice are two people.
+        # A full stop that ends a sentence can trail the name in page text.
+        # The host must be tiktok.com itself, not a name that merely ends with it.
+        # Page data often holds the bio as escaped text (\n, \/, \u003e). Decode
+        # those first so an address after one is read the same as in plain text.
+        text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), page)
+        text = re.sub(r"\\([nrt/])", lambda m: "/" if m.group(1) == "/" else " ", text)
+        proven = any(m.group(1).lower() in ("", "www.", "m.")
+                     and m.group(2).lower().rstrip(".") == username.lower().rstrip(".")
+                     for m in re.finditer(
+                         # The host must start the address: right after "//", or not
+                         # glued to anything that would make it part of another address.
+                         r"(?:(?<=//)|(?<![A-Za-z0-9._%~\-/=?&#@]))"
+                         r"((?:[a-z0-9\-]+\.)*)tiktok\.com/@([\w.\-]+)",
+                         text, re.I))
         if not proven:
-            proven = any(_acct_key(u) in anchors for u in urls)               # links a known account
+            proven = any(k[1] and k in anchors                                # links a known account
+                         for k in map(_acct_key, urls))
         if proven:
             return ("proof", url, [(_label_for_link(u), u) for u in urls])
         # No owner-placed link, so not confirmed. A matching profile photo is a
@@ -1415,7 +1542,7 @@ def resolve_pivots(data, session=None):
     # Promote any candidate whose page backlinks to this TikTok, links to an account
     # already confirmed theirs, or uses the SAME profile photo as this TikTok, and
     # pull the accounts those proven pages list. The rest stay unverified.
-    anchors = {_acct_key(u) for _, u in shared if _host_of(u)}
+    anchors = {k for k in (_acct_key(u) for _, u in shared if _host_of(u)) if k[1]}
     av_bytes = _fetch_image_bytes(data.get("avatar"), sess) if data.get("avatar") else None
     subject_hash = _dhash(av_bytes)
     verified, extras, photo_leads = _verify_same_handle(
