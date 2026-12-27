@@ -796,7 +796,7 @@ class TestNoSavedLoginOnChecks(unittest.TestCase):
         class Sess:
             def get(self, url, **kwargs):
                 real = url in ("https://www.flickr.com/people/alice", "https://pastebin.com/u/alice")
-                r = _Resp(200 if real or "flickr.com" in url else 404)
+                r = _Resp(200 if real or url.startswith("https://www.flickr.com/people/") else 404)
                 r.url = url
                 return r
 
@@ -807,7 +807,7 @@ class TestNoSavedLoginOnChecks(unittest.TestCase):
         def sess(control_answer):
             class Sess:
                 def get(self, url, **kwargs):
-                    if "pastebin.com" in url and not url.endswith("/alice"):
+                    if url.startswith("https://pastebin.com/u/") and not url.endswith("/alice"):
                         if control_answer is None:
                             raise OSError("timed out")
                         r = _Resp(control_answer)
