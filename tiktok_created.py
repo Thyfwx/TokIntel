@@ -415,13 +415,54 @@ def osint_pivots(data):
         # Lens is the general fallback. TinEye is dropped: it only finds exact copies
         # of the same image file, which is noise here, not the person.
         avq = quote(avatar, safe="")
-        pivots.append(("Yandex (by face)", f"https://yandex.com/images/search?rpt=imageview&url={avq}"))
+        pivots.append(("Yandex (reverse image)", f"https://yandex.com/images/search?rpt=imageview&url={avq}"))
         pivots.append(("Google Lens", f"https://lens.google.com/uploadbyurl?url={avq}"))
     if username:
         # Shown only when a snapshot actually exists (verified in probe_pivots).
         pivots.append(("Wayback", f"https://web.archive.org/web/*/tiktok.com/@{u}"))
+    uid = data.get("user_id")
+    if uid and str(uid).isascii() and str(uid).isdigit():
+        # The account's immutable numeric id. A @handle is cosmetic and can be
+        # changed; this id never does. Searching it pivots to references that
+        # survive a rename (some analytics mirrors key profiles by it). A search
+        # you run yourself, not an auto-result, so it lives with the finders.
+        pivots.append(("ID search", f"https://www.google.com/search?q=tiktok+{quote(str(uid), safe='')}"))
 
     return pivots
+
+
+def identity_anchor(data):
+    """The account's permanent fingerprint and rename history, read straight from
+    the profile JSON. TikTok's numeric user id and secUid never change, even when
+    the owner renames the @handle or the display name, so they anchor an account
+    across a rebrand, the one move that otherwise sheds a trail. Returns a list of
+    (label, value) facts, or [] for a non-account. uniqueIdModifyTime /
+    nickNameModifyTime are 0 when the name was never changed, a real timestamp when
+    it was, so a value greater than 0 is a certain 'this was renamed' signal."""
+    if not isinstance(data, dict) or data.get("type") != "account":
+        return []
+    facts = []
+    uid = data.get("user_id")
+    sec = _clean(str(data.get("sec_uid"))) if data.get("sec_uid") else None
+    if uid:
+        facts.append(("user ID", _clean(str(uid))))
+    if sec:
+        facts.append(("secUid", sec))
+
+    def when(x):
+        # A real timestamp only: not True/False, and one the calendar can show.
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not x > 0:
+            return None
+        date, age = fmt(x), human_age(x)
+        return f"{date}  ·  {age}" if date and age else None
+
+    handle_changed = when(data.get("unique_id_modify_time"))
+    if handle_changed:
+        facts.append(("@handle last changed", handle_changed))
+    name_changed = when(data.get("nick_name_modify_time"))
+    if name_changed:
+        facts.append(("display name changed", name_changed))
+    return facts
 
 
 # Only the account's own bio link is a "their link". Everything else osint_pivots
@@ -430,10 +471,52 @@ def osint_pivots(data):
 _THEIR_LINKS = {"Bio link"}
 
 
-# The one pivot still worth a network check before showing: Wayback, verified
-# through the availability API. Nothing else is probed, because a username merely
-# resolving on another site is not evidence it is the same person.
-_PROBE_LABELS = {"Wayback"}
+# Pivots worth a network check before showing. Wayback: verified through the
+# availability API. ID search: shown only when the immutable numeric id is actually
+# indexed somewhere, so it isn't offered as a dead-end search. Nothing else is
+# probed, because a username merely resolving on another site is not evidence it is
+# the same person.
+_PROBE_LABELS = {"Wayback", "ID search"}
+
+
+def _stable_id_indexed(uid, session=None):
+    """True if the immutable numeric user id is publicly indexed somewhere - a page
+    that actually carries the id in its URL (e.g. an analytics mirror's per-account
+    page), the signal that searching the id will surface references instead of
+    nothing. Keyless DuckDuckGo search; on a throttle or error it returns False, so a
+    dead-end search is hidden, never shown on a guess. The result URLs are only
+    string-checked, never fetched, so no SSRF."""
+    if not uid:
+        return False
+    uid = str(uid)
+    sess = session or new_session()
+    try:
+        r = _get_no_saved_login(sess, "https://html.duckduckgo.com/html/", 10,
+                                params={"q": f"tiktok {uid}"}, headers={"User-Agent": UA})
+        try:
+            code, body = r.status_code, (r.text if r.status_code == 200 else "")
+        finally:
+            r.close()
+    except Exception:                        # includes a reply that breaks off part way
+        return False
+    if code != 200:                          # a throttle or error page proves nothing
+        return False
+    for raw in re.findall(r"uddg=([^&\"']+)", body):
+        url = unquote(raw)
+        host = _host_of(url)
+        # A page that genuinely indexes THIS account carries the numeric id in its
+        # own URL. A mirror's generic landing page (which merely ranked for the
+        # query) does not, so requiring the id in the url rules out those false hits.
+        # The id must stand alone in the page's path, not sit inside a longer number
+        # or word, and not merely echo the search in a query string.
+        try:
+            path = urlparse(url).path or ""
+        except ValueError:                   # a malformed result URL
+            continue
+        if (host and host != "tiktok.com" and not host.endswith(".tiktok.com")
+                and re.search(rf"(?<![A-Za-z0-9]){re.escape(uid)}(?![A-Za-z0-9])", path)):
+            return True
+    return False
 
 
 # ----------------------------------------------------- link-in-bio expansion
@@ -442,10 +525,11 @@ _PROBE_LABELS = {"Wayback"}
 # can't steer the fetch at some other target. The links found on such a page
 # were put there by the owner, so they are real, not a same-name guess.
 _LINK_IN_BIO_HOSTS = {
-    "linktr.ee", "linktree.com", "beacons.ai", "beacons.page", "allmylinks.com",
+    "linktr.ee", "tr.ee", "linktree.com", "beacons.ai", "beacons.page", "allmylinks.com",
     "bio.link", "solo.to", "lnk.bio", "linkin.bio", "komi.io", "hoo.be",
     "snipfeed.co", "tap.bio", "milkshake.app", "shor.by", "stan.store",
     "carrd.co", "campsite.bio", "many.link", "pillar.io", "withkoji.com", "msha.ke",
+    "linkpop.com", "lit.link", "flow.page", "about.me",
 }
 
 # (The old host-noise list is gone: the reputable-platform allowlist in
@@ -472,7 +556,35 @@ _HOST_LABEL = {
     "linkedin.com": "LinkedIn", "kick.com": "Kick", "substack.com": "Substack",
     "roblox.com": "Roblox", "last.fm": "Last.fm", "chess.com": "Chess.com",
     "pastebin.com": "Pastebin",
+    "gitlab.com": "GitLab", "keybase.io": "Keybase", "wattpad.com": "Wattpad",
+    "producthunt.com": "Product Hunt", "docker.com": "Docker Hub",
+    "myanimelist.net": "MyAnimeList", "goodreads.com": "Goodreads",
+    "fiverr.com": "Fiverr", "gravatar.com": "Gravatar", "slides.com": "Slides",
+    "mastodon.social": "Mastodon", "rumble.com": "Rumble", "untappd.com": "Untappd",
+    # Creator-monetization / adult platforms. Surfaced ONLY when the person links
+    # them themselves (bio, link-in-bio), never guessed from a matching handle -
+    # people use different names on these, and a wrong guess would falsely tie an
+    # innocent person to an adult account.
+    "fansly.com": "Fansly", "manyvids.com": "ManyVids", "fanvue.com": "Fanvue",
+    "chaturbate.com": "Chaturbate", "pornhub.com": "PornHub", "clips4sale.com": "Clips4Sale",
+    "loyalfans.com": "LoyalFans", "justfor.fans": "JustForFans",
 }
+
+# A subset of the platforms above that must NEVER be surfaced from a same-handle
+# web search or existence probe, only from a link the person placed themselves. A
+# matching handle on one of these is not evidence the same person owns it, and a
+# false association here is uniquely harmful.
+_ADULT_HOSTS = {
+    "onlyfans.com", "fansly.com", "manyvids.com", "fanvue.com", "chaturbate.com",
+    "pornhub.com", "clips4sale.com", "loyalfans.com", "justfor.fans",
+}
+
+
+def _is_adult_host(host):
+    """True for one of _ADULT_HOSTS or a subdomain of one (de.pornhub.com,
+    m.onlyfans.com), so a regional or mobile host can't slip past the gate."""
+    host = (host or "").rstrip(".")              # "onlyfans.com." is the same host
+    return any(host == h or host.endswith("." + h) for h in _ADULT_HOSTS)
 
 
 def _host_of(url):
@@ -482,6 +594,25 @@ def _host_of(url):
     except Exception:
         return ""
     return host[4:] if host.startswith("www.") else host
+
+
+def _dedupe_key(url):
+    """Key for spotting the same account listed twice. Handles are matched without
+    regard to case (/CharliDAmelio and /charlidamelio are one account), except an
+    opaque id such as YouTube's /channel/UC..., a Spotify artist id, a Discord invite
+    code or a tr.ee short link, where case tells two apart."""
+    host = _host_of(url)
+    try:
+        path = (urlparse(url).path or "").rstrip("/")
+    except ValueError:                       # a malformed URL still gets a key
+        path = ""
+    opaque = (host in ("tr.ee", "discord.gg")
+              or re.search(r"/(channel|invite|artist)/", path.lower()))
+    key = host + (path if opaque else path.lower())
+    who = _acct_key(url)[1]
+    if "?" in who:                           # profile.php?id=..., user.aspx?username=...
+        key += who[who.index("?"):]
+    return key
 
 
 def _label_for_link(url):
@@ -645,7 +776,8 @@ def _is_content_not_account(host, path):
     album) rather than an account/profile, so they aren't listed as 'their YouTube'
     when they're really just a video they linked. Keeps account discovery to actual
     accounts."""
-    p = (path or "").lower()
+    p = re.sub(r"^/+", "/", (path or "").lower())   # "//a/b" is the same path as "/a/b"
+    host = (host or "").rstrip(".")
     if host == "youtu.be":
         return True                                      # always a single video
     if host == "youtube.com":
@@ -659,9 +791,21 @@ def _is_content_not_account(host, path):
     if host in ("x.com", "twitter.com"):
         return "/status/" in p                           # a tweet, not the account
     if host == "facebook.com":
-        return bool(re.search(r"/(posts|photos|videos|story\.php|permalink)", p))
+        return bool(re.search(r"/(posts|photos|videos|permalink)(/|\.php|$)|/story\.php", p))
     if host == "reddit.com":
         return "/comments/" in p                         # a thread, not the user
+    if host == "github.com":
+        # github.com/<user> is a profile; github.com/<user>/<repo> is a repo, not an
+        # account (and /orgs, /sponsors, etc. are site chrome).
+        return bool(re.match(r"^/[^/]+/.+", p) or re.match(r"^/(orgs|sponsors|topics|search)(?:/|$)", p))
+    if host == "pornhub.com" or host.endswith(".pornhub.com"):
+        return not re.match(r"^/(model|pornstar|users)/", p)   # only creator pages are accounts
+    if host == "manyvids.com" or host.endswith(".manyvids.com"):
+        return not re.match(r"^/profile/", p)            # a clip page, not the profile
+    if host == "gravatar.com" or host.endswith(".gravatar.com"):
+        # gravatar.com/<name> is a profile; /avatar/<hash> is just a picture a site
+        # embeds (and the hash is derived from somebody's email address).
+        return bool(re.match(r"^/+(avatar|userimage)/", p))
     return False
 
 
@@ -696,7 +840,7 @@ def _extract_destination_links(page, self_host):
             return
         if re.search(r"\.(?:css|js|png|jpe?g|svg|webp|gif|ico|woff2?|ttf|mp4|json|xml)(?:\?|#|$)", url, re.I):
             return
-        key = host + (urlparse(url).path or "").rstrip("/")
+        key = _dedupe_key(url)
         if key in seen:
             return
         seen.add(key)
@@ -757,7 +901,8 @@ def expand_link_in_bio(bio_link, session=None):
     smart-link, ...) is read too, but only its links to recognized account
     platforms are kept, so an ordinary site's nav and press links aren't mistaken
     for accounts; and if it points at the owner's own link-in-bio page, that is
-    opened one more hop. A direct profile on a big platform (a YouTube or Instagram
+    opened one more hop. An adult site link is kept only from the first page: a
+    page further along may not be the owner's, and that is too thin for such a link. A direct profile on a big platform (a YouTube or Instagram
     bio link) is never scraped for "their other accounts", because such a page's
     links are the platform's own chrome, not the person's; it just stands as the
     one account they linked. Pages that hide links behind JavaScript yield nothing,
@@ -787,7 +932,9 @@ def expand_link_in_bio(bio_link, session=None):
             if _allow_listed_host(dhost) and hops < 2:
                 harvest(dest, hops + 1)          # follow a nested link-in-bio page
                 continue
-            key = dhost + (urlparse(dest).path or "").rstrip("/")
+            if hops >= 1 and _is_adult_host(dhost):
+                continue                         # adult links count from the first page only
+            key = _dedupe_key(dest)
             if key not in seen_acct:
                 seen_acct.add(key)
                 out.append((_label_for_link(dest), dest))
@@ -815,6 +962,23 @@ _BIO_LABEL_PATTERNS = [
      "Twitch", "https://www.twitch.tv/{}"),
     (re.compile(r'(?:^|[\s|·•,/\-])twitter\s*[:@]+\s*@?([a-zA-Z0-9_]{2,15})', re.I),
      "X", "https://x.com/{}"),
+    # 'x: @handle' is common now, but a bare 'x' is too ambiguous, so require the @.
+    (re.compile(r'(?:^|[\s|·•,/\-])x\s*[:@]\s*@([a-zA-Z0-9_]{2,15})', re.I),
+     "X", "https://x.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])(?:telegram|tg)\s*[:@]+\s*@?([a-zA-Z0-9_]{4,32})', re.I),
+     "Telegram", "https://t.me/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])(?:facebook|fb)\s*[:@]+\s*@?([a-zA-Z0-9.]{3,40})', re.I),
+     "Facebook", "https://www.facebook.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])reddit\s*[:@]+\s*(?:u/)?@?([a-zA-Z0-9_\-]{3,20})', re.I),
+     "Reddit", "https://www.reddit.com/user/{}"),
+    # 'kick' is also a verb ("kick @bob out"), so it needs the colon.
+    (re.compile(r'(?:^|[\s|·•,/\-])kick\s*:\s*@?([a-zA-Z0-9_]{3,25})', re.I),
+     "Kick", "https://kick.com/{}"),
+    (re.compile(r'(?:^|[\s|·•,/\-])threads\s*[:@]+\s*@?([a-zA-Z0-9._]{2,30})', re.I),
+     "Threads", "https://www.threads.net/@{}"),
+    # No adult / creator-monetization site is read from a bio label. A line such as
+    # "NOT ME | onlyfans: @fake" has the same shape as a real one, and a wrong match
+    # would tie a person to an adult account. A full link the owner pasted still counts.
 ]
 
 # Words that follow a platform label but aren't a handle, so we don't turn
@@ -822,7 +986,8 @@ _BIO_LABEL_PATTERNS = [
 _BIO_STOPWORDS = {"com", "net", "org", "the", "and", "for", "dm", "dms", "me", "my",
                   "business", "inquiries", "inquiry", "only", "new", "live", "now",
                   "real", "official", "email", "gmail", "yahoo", "contact", "link",
-                  "below", "here", "follow", "soon", "coming"}
+                  "below", "here", "follow", "soon", "coming", "http", "https", "www",
+                  "no", "not", "none", "never", "stop", "dont", "nope"}
 
 
 def _accounts_from_bio_text(bio, session=None):
@@ -840,12 +1005,30 @@ def _accounts_from_bio_text(bio, session=None):
             continue
         host = _host_of(url)
         if _is_account_host(host) and not _allow_listed_host(host):
+            if _is_content_not_account(host, urlparse(url).path):
+                continue                                 # a video, repo or picture, not an account
             out.append((_label_for_link(url), url))      # a direct account link they wrote
         else:
             out.extend(expand_link_in_bio(url, session=sess))   # aggregator / personal site
     for rx, label, tmpl in _BIO_LABEL_PATTERNS:
         for m in rx.finditer(bio):
-            handle = m.group(1).strip('._-')
+            # A handle that carries on past the match ("@alice-smith" cut to "alice",
+            # or the "https" of a pasted link) is not the name they wrote; a wrong
+            # half-name would point at somebody else's account, so skip it.
+            # Accented letters, combining marks and a second @ ("name@mail.com") all
+            # count as carrying on ("maría" must not become "mar").
+            rest = bio[m.end():]
+            if (re.match(r"[\w@]|[.\-:/]+[\w/]", rest)
+                    or unicodedata.category(rest[:1] or " ") in ("Mn", "Mc", "Me", "Cf")):
+                continue                     # incl. combining marks and invisible joiners
+            # Belt and braces for the rule above the pattern list.
+            if _is_adult_host(_host_of(tmpl)):
+                continue
+            # Only a sentence's closing dot is trimmed; a leading or trailing
+            # underscore is part of the name ("_alice_" is not "alice").
+            handle = m.group(1).rstrip('.')
+            if not handle.isascii() or handle.startswith(('.', '-')):
+                continue
             if 2 <= len(handle) <= 30 and handle.lower() not in _BIO_STOPWORDS:
                 out.append((label, tmpl.format(quote(handle, safe=''))))
     return out
@@ -862,7 +1045,7 @@ def _search_handle_accounts(username, session=None):
     Best-effort: search engines throttle automated queries, and on a throttle this
     just returns nothing (never an error, never a fake), the rest of the pivots are
     unaffected."""
-    if not username:
+    if not username or username.lower() in _RESERVED_HANDLES:
         return []
     sess = session or new_session()
     norm = re.sub(r"[._\-]", "", username.lower())
@@ -878,7 +1061,18 @@ def _search_handle_accounts(username, session=None):
         # substring, so "alex" can't match "alexander".
         if host == "tiktok.com" or not _is_account_host(host):
             return
+        # A single piece of content (a video, a repo, an embedded avatar image) is
+        # not an account page, even when its first path segment equals the handle.
         segs = [s for s in (urlparse(url).path or "").lower().lstrip("/").split("/") if s]
+        # youtube.com/NAME is an older channel address. It is let through here only,
+        # where that one segment must equal the handle being searched.
+        old_channel = (host == "youtube.com" and len(segs) == 1
+                       and segs[0] == username.lower()               # the exact name
+                       and re.fullmatch(r"[a-z0-9]+", segs[0])       # those names are plain
+                       and segs[0] not in ("watch", "playlist", "shorts", "results", "feed",
+                                           "embed", "live", "redirect", "about"))
+        if not old_channel and _is_content_not_account(host, urlparse(url).path):
+            return
         cand = segs[0].lstrip("@") if segs else ""
         if not cand or re.sub(r"[._\-]", "", cand) != norm:
             return
@@ -889,9 +1083,13 @@ def _search_handle_accounts(username, session=None):
         found.append((_label_for_link(url), url))
 
     try:
-        r = sess.get("https://html.duckduckgo.com/html/", params={"q": f'"{username}"'},
-                     timeout=10, headers={"User-Agent": UA})
-        for raw in re.findall(r"uddg=([^&\"']+)", r.text):
+        r = _get_no_saved_login(sess, "https://html.duckduckgo.com/html/", 10,
+                                params={"q": f'"{username}"'}, headers={"User-Agent": UA})
+        try:
+            body = r.text
+        finally:
+            r.close()
+        for raw in re.findall(r"uddg=([^&\"']+)", body):
             consider(unquote(raw))
     except Exception:
         pass
@@ -902,21 +1100,95 @@ def _search_handle_accounts(username, session=None):
 # same-handle existence check is meaningful. Instagram / X / Twitch / Reddit are
 # deliberately NOT here: they answer the same for a real and a fake name, so a hit
 # there would prove nothing.
+# Each platform here was empirically vetted: a known-real handle returns HTTP 200 and
+# two different junk handles do NOT, so a 200 is real evidence the account exists, not
+# a guess. Login-walled or soft-404 sites (Instagram, X, Threads, Reddit, Twitch,
+# Steam, Spotify, Telegram, Bluesky, ...) were tested and REJECTED because they answer
+# 200 for any name, which would falsely surface a namesake. The probe only ever keeps a
+# 200, so a 403/404/redirect is treated as "not found", never as the profile existing.
+#
+# An entry is (label, check_url) or (label, check_url, display_url). The check_url is
+# requested; the display_url (when given) is what the user is shown. That split lets us
+# check a platform's clean JSON API - which 404s for a non-user and so can't be fooled
+# by a site route like github.com/about - while still linking to the human profile page.
 _PROBE_PLATFORMS = [
-    ("YouTube",    "https://www.youtube.com/@{}"),
-    ("GitHub",     "https://github.com/{}"),
-    ("Snapchat",   "https://www.snapchat.com/add/{}"),
-    ("SoundCloud", "https://soundcloud.com/{}"),
-    ("Patreon",    "https://www.patreon.com/{}"),
-    ("Tumblr",     "https://www.tumblr.com/{}"),
-    ("Roblox",     "https://www.roblox.com/user.aspx?username={}"),
-    ("Linktree",   "https://linktr.ee/{}"),
-    ("Behance",    "https://www.behance.net/{}"),
-    ("Last.fm",    "https://www.last.fm/user/{}"),
-    ("Chess.com",  "https://www.chess.com/member/{}"),
-    ("Pastebin",   "https://pastebin.com/u/{}"),
-    ("Flickr",     "https://www.flickr.com/people/{}"),
+    ("YouTube",     "https://www.youtube.com/@{}"),
+    # GitHub and Chess.com are checked via their public APIs (route-immune: a non-user
+    # is a clean 404), then shown as the normal profile URL.
+    ("GitHub",      "https://api.github.com/users/{}", "https://github.com/{}"),
+    ("Snapchat",    "https://www.snapchat.com/add/{}"),
+    ("SoundCloud",  "https://soundcloud.com/{}"),
+    ("Patreon",     "https://www.patreon.com/{}"),
+    ("Tumblr",      "https://www.tumblr.com/{}"),
+    ("Roblox",      "https://www.roblox.com/user.aspx?username={}"),
+    ("Linktree",    "https://linktr.ee/{}"),
+    ("Behance",     "https://www.behance.net/{}"),
+    ("Chess.com",   "https://api.chess.com/pub/player/{}", "https://www.chess.com/member/{}"),
+    ("Pastebin",    "https://pastebin.com/u/{}"),
+    ("Flickr",      "https://www.flickr.com/people/{}"),
+    # Vetted additions. Each puts the handle under a DEDICATED profile namespace
+    # (/user/, /@, /u/, /profile/) or a clean API, so a 200 means a real user with that
+    # name, not a site route - bare-root templates (host/{handle}) were rejected because
+    # pages like github.com/about or goodreads.com/book also answer 200 and aren't people.
+    ("Wattpad",     "https://www.wattpad.com/user/{}"),
+    ("Product Hunt","https://www.producthunt.com/@{}"),
+    ("Docker Hub",  "https://hub.docker.com/u/{}"),
+    ("MyAnimeList", "https://myanimelist.net/profile/{}"),
+    ("Gravatar",    "https://api.gravatar.com/v3/profiles/{}", "https://gravatar.com/{}"),
+    ("Mastodon",    "https://mastodon.social/@{}"),
+    ("Rumble",      "https://rumble.com/user/{}"),
+    ("Untappd",     "https://untappd.com/user/{}"),
 ]
+
+# Handles that are themselves a common site-route or generic word. No platform can
+# tell a real "@news" user from its own /news page, so for one of these we skip the
+# same-handle probes entirely rather than surface a pile of site pages as "accounts".
+# A normal personal handle (charlidamelio, thyfwx) is never in here, so real lookups
+# are untouched; this only spares the pathological word-handle case.
+_RESERVED_HANDLES = {
+    "about", "home", "help", "login", "signin", "signup", "register", "explore",
+    "settings", "search", "blog", "jobs", "careers", "team", "teams", "pricing",
+    "features", "contact", "support", "store", "shop", "user", "users", "admin",
+    "api", "app", "apps", "dashboard", "profile", "account", "accounts", "news",
+    "docs", "terms", "privacy", "security", "download", "downloads", "premium",
+    "pro", "plus", "new", "popular", "trending", "discover", "browse", "feed",
+    "notifications", "messages", "mail", "faq", "legal", "status", "developers",
+    "developer", "partners", "press", "media", "advertise", "ads", "brand",
+    "mobile", "web", "index", "main", "default", "test", "demo", "sample",
+    "example", "info", "logout", "signout", "auth", "oauth", "static", "assets",
+    "all", "public", "private", "official", "music", "art", "video", "photos",
+    "book", "list", "group", "quotes", "genres",
+}
+
+
+def _get_no_saved_login(sess, url, timeout, hops=10, params=None, headers=None):
+    """GET that follows redirects by hand and returns the last response. The HTTP
+    library looks the host up in the user's ~/.netrc again on every redirect it
+    follows itself, so `auth=_no_auth` on the first request alone is not enough;
+    here it is passed on each hop, and no saved login goes to any of them."""
+    cur, r = url, None
+    extra = {"headers": headers} if headers else {}
+    if params:                               # the query belongs to the first address only
+        extra["params"] = params
+    for _ in range(hops + 1):
+        r = sess.get(cur, timeout=timeout, allow_redirects=False, stream=True, auth=_no_auth,
+                     **extra)
+        extra.pop("params", None)
+        loc = None
+        if r.status_code in (301, 302, 303, 307, 308):
+            loc = (getattr(r, "headers", None) or {}).get("Location")
+        nxt = urljoin(cur, loc) if loc else ""
+        if not nxt.startswith(("http://", "https://")):
+            return r
+        r.close()
+        cur = nxt
+    return r
+
+
+def handle_checks_skipped(username):
+    """True when the automatic username checks do not run for this handle, because
+    it is a common site word (news, about) that would match pages, not people."""
+    return bool(username) and username.lower() in _RESERVED_HANDLES
 
 
 def _same_handle_probes(username, session=None):
@@ -925,24 +1197,69 @@ def _same_handle_probes(username, session=None):
     hits (a distinctive handle is likely the person, a common one may be a namesake),
     shown in the 'same username elsewhere' group, never as confirmed accounts. The
     hosts are fixed platform domains, so there is no SSRF surface."""
-    if not username:
+    if not username or username.lower() in _RESERVED_HANDLES:
         return []
     sess = session or new_session()
-    u = quote(username, safe="")
-    cands = [(label, tmpl.format(u)) for label, tmpl in _PROBE_PLATFORMS]
+
+    # Each candidate is (label, url-to-check, url-to-show); the shown URL defaults to
+    # the checked one unless the entry gives a separate display URL (the API case).
+    def cands_for(name):
+        u = quote(name, safe="")
+        return [(e[0], e[1].format(u), (e[2] if len(e) > 2 else e[1]).format(u))
+                for e in _PROBE_PLATFORMS]
+
+    cands = cands_for(username)
 
     def check(item):
-        label, url = item
+        label, check_url, disp_url = item
         try:
-            r = sess.get(url, timeout=6, allow_redirects=True, stream=True)
-            code = r.status_code
+            r = _get_no_saved_login(sess, check_url, timeout=8)
+            code, final = r.status_code, getattr(r, "url", None)
             r.close()
-            return (label, url) if code == 200 else None
+            if code != 200:
+                return None
+            # An API lookup (the entries with a separate display URL) must be answered
+            # from the address that was asked for. If the API redirected to some other
+            # record, the answer is about a different account, not this name.
+            if check_url != disp_url:
+                if not isinstance(final, str):
+                    return None              # no final address to check: not a match
+                asked, got = urlparse(check_url), urlparse(final)
+                if ((got.hostname or "").lower() != (asked.hostname or "").lower()
+                        or got.path.rstrip("/").lower() != asked.path.rstrip("/").lower()
+                        or got.query != asked.query):
+                    return None
+            return (label, disp_url)
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cands)) as ex:
-        return [r for r in ex.map(check, cands) if r]
+    def says_no(item):
+        try:
+            r = _get_no_saved_login(sess, item[1], timeout=8)
+            code = r.status_code
+            r.close()
+            return item[0], code in (404, 410)
+        except Exception:
+            return item[0], False
+
+    # Cap the concurrency so the probes go in a few small waves rather than one big
+    # burst. Firing all of them at once made a real account occasionally time out and
+    # vanish from one run to the next; a real 200 still confirms it, but the smaller
+    # bursts keep a genuine account from being missed on a fluke.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(cands))) as ex:
+        hits = [r for r in ex.map(check, cands) if r]
+        if not hits:
+            return []
+        # A site can start answering 200 for every name (a bot check page, a soft
+        # "not found"), sometimes only now and then. Ask each site that said yes about
+        # a name nobody has. Its yes is kept only when it clearly says no to that one;
+        # a yes, an error or no answer means its word cannot be trusted today.
+        # The name is kept short enough to be a valid username everywhere.
+        junk = "zq" + "".join(random.choices(string.ascii_lowercase + string.digits, k=13))
+        said_yes = {label for label, _ in hits}
+        control = [c for c in cands_for(junk) if c[0] in said_yes]
+        honest = {label for label, ok in ex.map(says_no, control) if ok}
+        return [h for h in hits if h[0] in honest]
 
 
 # Photo-match: an optional, automated identity check. If a same-handle candidate's
@@ -975,6 +1292,51 @@ def _dhash(img_bytes, size=8):
         return bits
     except Exception:
         return None
+
+
+def _is_flat_image(img_bytes):
+    """True if the image is one flat colour (a blank or default avatar), False if it
+    has any real detail, None if Pillow is missing or the bytes aren't readable.
+    Judged by how far each colour channel spreads, so a picture made of horizontal
+    bands or a top to bottom fade is not mistaken for a blank one."""
+    if _PILImage is None or not img_bytes:
+        return None
+    try:
+        px = _PILImage.open(io.BytesIO(img_bytes)).convert("RGB").resize((16, 16)).tobytes()
+    except Exception:
+        return None
+    # Each colour channel on its own: red beside a green of the same brightness is
+    # two colours, and one solid colour is flat whatever the colour.
+    return bool(px) and all(max(px[c::3]) - min(px[c::3]) < 16 for c in range(3))
+
+
+def _looks_photographic(img_bytes):
+    """True if the avatar looks like a real photograph (so a reverse-image / face
+    search is worth offering), False if it looks like a flat logo, graphic, or
+    near-solid image, None if Pillow is missing or the bytes aren't readable.
+
+    Heuristic, Pillow only: a logo or blank avatar is dominated by a single flat
+    colour, while a photo's colours are spread out. Measured on a real avatar set, it
+    kept every human face (charlidamelio, mrbeast, the Rock, ...) and rejected most
+    brand logos (NASA, Nike, Netflix, ...); the few it lets through are busy colourful
+    crests. It leans toward SHOWING the finder; a face on a large plain backdrop can
+    still read as flat, and then only the Yandex finder is hidden."""
+    if _PILImage is None or not img_bytes:
+        return None
+    try:
+        im = _PILImage.open(io.BytesIO(img_bytes)).convert("RGB").resize((64, 64))
+    except Exception:
+        return None
+    px = im.tobytes()
+    counts = {}
+    for i in range(0, len(px), 3):
+        c = px[i:i + 3]
+        counts[c] = counts.get(c, 0) + 1
+    total = sum(counts.values())
+    if not total:
+        return None
+    dominant = max(counts.values()) / total
+    return dominant <= 0.40 and len(counts) >= 64
 
 
 def _hamming(a, b):
@@ -1027,12 +1389,102 @@ def _og_image(page):
     return html.unescape(m.group(1)) if m else None
 
 
+# Path words that introduce an account name on these sites (hub.docker.com/u/NAME).
+# A link that stops at the word itself (hub.docker.com/u) names nobody.
+_ACCT_NAMESPACES = {
+    "docker.com": {"u"}, "wattpad.com": {"user"}, "myanimelist.net": {"profile"},
+    "rumble.com": {"user", "c"}, "untappd.com": {"user"}, "last.fm": {"user"},
+    "pastebin.com": {"u"}, "flickr.com": {"people", "photos"}, "chess.com": {"member"},
+    "snapchat.com": {"add"}, "reddit.com": {"user", "u"},
+    "youtube.com": {"channel", "c", "user"}, "linkedin.com": {"in", "company"},
+    "pornhub.com": {"model", "pornstar", "users"}, "manyvids.com": {"profile"},
+    "spotify.com": {"user", "artist"}, "bsky.app": {"profile"}, "roblox.com": {"users"},
+    "facebook.com": {"people"}, "discord.com": {"invite"}, "paypal.com": {"paypalme"},
+    "gofundme.com": {"f"},
+}
+
+# Sites where the account is the subdomain (alice.tumblr.com), so an empty path
+# still names somebody.
+# Subdomains of those sites that are the site's own pages, not somebody's account.
+_SERVICE_SUBDOMAINS = {"www", "m", "hub", "music", "web", "accounts", "login", "store",
+                       "shop", "play", "apps", "mobile", "en", "help", "support", "staff", "status", "open", "blog",
+                       "api", "app", "assets", "media", "cdn", "about", "engineering",
+                       "daily", "docs", "developers", "on", "reader"}
+# Sites where everything after the account part of the path is a tab or item of
+# that account: youtube.com/@name/videos, /@name/join and twitch.tv/name/clips are
+# all the account itself. Only listed sites, because elsewhere a second segment is
+# something else (github.com/name/videos is a repository).
+# The words are that site's own pages, which are not accounts and keep their path.
+_ACCT_TABBED_HOSTS = {
+    "youtube.com": {"watch", "playlist", "shorts", "live", "results", "feed", "embed",
+                    "redirect", "hashtag", "clip", "post"},
+    "twitch.tv": {"videos", "directory", "clip", "collections", "p"},
+    "roblox.com": {"games", "catalog", "groups", "communities", "library", "bundles"},
+}
+
+
 def _acct_key(url):
-    """A loose identity key for an account URL, (host, normalized handle), so the
-    same account written slightly differently still matches across sources."""
+    """Identity key for an account URL, (host, handle), used to tell whether two
+    links are the same account. The handle is the whole path, lowercased (a channel
+    id or invite code keeps its case), without a trailing slash, a tab of the page
+    (/videos, /profile) or a leading @. Using the whole path means two accounts on
+    one site get different keys whatever shape that site's addresses take, and a
+    shape this does not know simply fails to match. A page named by a query keeps
+    the part that names the account (?id=, ?username=). The handle is "" when the
+    URL names no account; callers must never match on that."""
     host = _host_of(url)
-    segs = [s for s in (urlparse(url).path or "").lower().lstrip("/").split("/") if s]
-    handle = re.sub(r"[._\-@]", "", segs[0]) if segs else ""
+    try:
+        parts = urlparse(url)
+        raw = [s for s in (parts.path or "").split("/") if s]
+    except ValueError:                       # a malformed URL names no account
+        return (host, "")
+    segs = [s.lower() for s in raw]
+    if not segs:
+        # alice.tumblr.com, alice.medium.com: the subdomain is the account, and it is
+        # already in host. A bare site root, or a service subdomain, names nobody.
+        labels = host.split(".")
+        named = len(labels) >= 3 and labels[0] not in _SERVICE_SUBDOMAINS
+        return (host, "/" if named else "")
+    words = next((w for h, w in _ACCT_NAMESPACES.items()
+                  if host == h or host.endswith("." + h)), ())
+    spaced = segs[0] in words and not segs[0].startswith("@")
+    pages = next((w for h, w in _ACCT_TABBED_HOSTS.items()
+                  if host == h or host.endswith("." + h)), None)
+    if pages is not None and segs[0] not in pages:
+        n = 2 if spaced else 1
+        segs, raw = segs[:n], raw[:n]        # drop the tabs of the account page
+    if segs[0].startswith("@"):
+        # /@user is a handle, never a path word. YouTube keeps the @, because
+        # youtube.com/@name and the older youtube.com/name can be two channels.
+        if not (host == "youtube.com" or host.endswith(".youtube.com")):
+            segs[0] = segs[0].lstrip("@")
+    elif spaced:
+        if len(segs) < 2:
+            return (host, "")                # the path word alone names nobody
+        if segs[0] in ("channel", "invite", "artist"):
+            segs[1] = raw[1]                 # an id or invite code is case sensitive
+        if segs[0] == "u" and "user" in words:
+            segs[0] = "user"                 # reddit: /u/NAME is /user/NAME
+    if host == "discord.gg":
+        segs[0] = raw[0]                     # an invite code is case sensitive
+    if (len(segs) == 1 and (host == "facebook.com" or host.endswith(".facebook.com"))
+            and not segs[0].endswith(".php")):
+        segs[0] = segs[0].replace(".", "")   # Facebook ignores dots in a profile name
+    handle = "/".join(segs)
+    if not handle:
+        return (host, "")
+    # Two pages name the account in the query, not the path. Only the parameter that
+    # names it counts; a tracking parameter such as ?ref=share names nobody.
+    param = next((q for h, page, q in (("facebook.com", "profile.php", "id"),
+                                       ("roblox.com", "user.aspx", "username"))
+                  if segs[-1] == page and (host == h or host.endswith("." + h))), None)
+    if param:
+        who = re.search(rf"(?:^|&){param}=([^&#]+)", parts.query or "", re.I)
+        if not who:
+            return (host, "")
+        handle += "?" + param + "=" + who.group(1).lower()
+    elif segs[-1].endswith((".php", ".aspx")) and parts.query:
+        return (host, "")                    # some other page that takes its subject from the query
     return (host, handle)
 
 
@@ -1057,7 +1509,6 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
     if not (candidates and username):
         return set(), [], set()
     sess = session or new_session()
-    norm = re.sub(r"[._\-]", "", username.lower())
     anchors = anchors or set()
     verified, extras, photo_leads = set(), [], set()
 
@@ -1067,10 +1518,47 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
         if not page:
             return None
         urls = _extract_destination_links(page, _host_of(final or url))
-        proven = any(re.sub(r"[._\-]", "", m.group(1).lower()) == norm        # backlinks TikTok
-                     for m in re.finditer(r"tiktok\.com/@([\w.\-]+)", page, re.I))
+        # The backlink must name this exact account: al.ice and alice are two people.
+        # A full stop that ends a sentence can trail the name in page text.
+        # The host must be tiktok.com itself, not a name that merely ends with it.
+        # Page data often holds the bio as escaped text (\n, \/, \u003e). Decode
+        # those first so an address after one is read the same as in plain text.
+        text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), page)
+        text = re.sub(r"\\([nrt/])", lambda m: "/" if m.group(1) == "/" else " ", text)
+
+        def after_label(m):
+            # "TikTok:tiktok.com/@name" follows a plain label and counts. After a
+            # colon inside another address (example.org/foo:tiktok.com/@name) it
+            # does not: the word before the colon then holds a dot (a host name) or
+            # a scheme, or starts or ends with a slash (a path).
+            i = m.start()
+            if i == 0 or text[i - 1] != ":":
+                return True
+            # Page text can hold a line break or space as an entity (&#10;, &nbsp;).
+            before = html.unescape(text[max(0, i - 2048):i - 1])
+            # Matched on the reversed text, so the scan runs once from the colon.
+            word = re.match(r"[^\s\"'<>()\[\]{}]*", before[::-1]).group(0)[::-1]
+            if len(word) == len(before) and i > 2048:
+                return False                 # no word start in sight: not a plain label
+            return ("." not in word and "://" not in word
+                    and not word.startswith("/") and not word.endswith("/"))
+
+        proven = any(m.group(1).lower() in ("", "www.", "m.")
+                     and m.group(2).lower().rstrip(".") == username.lower().rstrip(".")
+                     and after_label(m)
+                     for m in re.finditer(
+                         # The host must start the address: after a scheme or a bare
+                         # "//" that itself starts an address, or as plain text that is
+                         # not glued to anything that would make it part of another one.
+                         # An unquoted attribute (href=https://...) is valid HTML too.
+                         r"(?:(?:(?<![A-Za-z0-9._%~\-/=?&#@])|(?<=\s)[\w:.\-]+\s*=\s*)https?://"
+                         r"|(?:(?<![A-Za-z0-9._%~\-/=?&#@:])|(?<=\s)[\w:.\-]+\s*=\s*)//"
+                         r"|(?<![A-Za-z0-9._%~\-/=?&#@]))"
+                         r"((?:[a-z0-9\-]+\.)*)tiktok\.com/@([\w.\-]+)",
+                         text, re.I))
         if not proven:
-            proven = any(_acct_key(u) in anchors for u in urls)               # links a known account
+            proven = any(k[1] and k in anchors                                # links a known account
+                         for k in map(_acct_key, urls))
         if proven:
             return ("proof", url, [(_label_for_link(u), u) for u in urls])
         # No owner-placed link, so not confirmed. A matching profile photo is a
@@ -1106,7 +1594,7 @@ def resolve_pivots(data, session=None):
                 the two together), plus the accounts that page lists.
       web     : the same handle found ELSEWHERE but NOT proven - a direct check on
                 the platforms that reliably 404 for fakes (GitHub, YouTube, Snapchat,
-                SoundCloud, Patreon, Tumblr, Roblox, Linktree, Behance, Last.fm,
+                SoundCloud, Patreon, Tumblr, Roblox, Linktree, Behance,
                 Chess.com, Pastebin, Flickr) plus a keyless web search of the handle.
                 A distinctive handle is almost certainly them, a common one may be a
                 namesake, so it is labelled to verify with the photo.
@@ -1119,15 +1607,15 @@ def resolve_pivots(data, session=None):
     finders, shared, seen = [], [], set()
 
     def add_shared(label, url):
-        key = _host_of(url) + (urlparse(url).path or "").rstrip("/")
+        key = _dedupe_key(url)
         if key in seen:
             return
         seen.add(key)
         shared.append((label, url))
 
     for label, url, status in probed:
-        if label == "Wayback":
-            if status == "exists":               # never claim a 'none' we might be wrong about
+        if label in ("Wayback", "ID search"):
+            if status == "exists":               # only when it'll actually surface something
                 finders.append((label, url))
         elif label in _THEIR_LINKS:
             add_shared(label, url)
@@ -1144,7 +1632,7 @@ def resolve_pivots(data, session=None):
     candidates, cseen = [], set()
 
     def add_cand(label, url):
-        key = _host_of(url) + (urlparse(url).path or "").rstrip("/")
+        key = _dedupe_key(url)
         if key in seen or key in cseen:
             return
         cseen.add(key)
@@ -1154,19 +1642,27 @@ def resolve_pivots(data, session=None):
         add_cand(label, url)
     for label, url in _search_handle_accounts(username, session=sess):
         add_cand(label, url)
+    # An adult / creator-monetization account is shown only when the owner linked it
+    # (those arrive through the bio paths above). A same-handle one is dropped before
+    # any proving step, since a copied photo or a link on somebody else's page is not
+    # the owner saying it is theirs.
+    candidates = [(l, u) for l, u in candidates if not _is_adult_host(_host_of(u))]
 
     # Promote any candidate whose page backlinks to this TikTok, links to an account
     # already confirmed theirs, or uses the SAME profile photo as this TikTok, and
     # pull the accounts those proven pages list. The rest stay unverified.
-    anchors = {_acct_key(u) for _, u in shared if _host_of(u)}
-    subject_hash = _dhash(_fetch_image_bytes(data.get("avatar"), sess)) if data.get("avatar") else None
+    anchors = {k for k in (_acct_key(u) for _, u in shared if _host_of(u)) if k[1]}
+    av_bytes = _fetch_image_bytes(data.get("avatar"), sess) if data.get("avatar") else None
+    subject_hash = _dhash(av_bytes)
     verified, extras, photo_leads = _verify_same_handle(
         candidates, username, anchors=anchors, subject_hash=subject_hash, session=sess)
     for label, url in candidates:
         if url in verified:
             add_shared(label, url)
     for label, url in extras:
-        add_shared(label, url)
+        # Listed on a proven page, not placed by this owner, so the same rule holds.
+        if not _is_adult_host(_host_of(url)):
+            add_shared(label, url)
     # Whatever's left over is unverified, deduped against EVERYTHING now confirmed
     # (incl. accounts pulled off the proven pages), so nothing shows in both groups.
     # A same-handle profile whose photo also matches the avatar is the strongest of
@@ -1176,7 +1672,13 @@ def resolve_pivots(data, session=None):
     for label, url in candidates:
         if url in verified:
             continue
-        key = _host_of(url) + (urlparse(url).path or "").rstrip("/")
+        # An adult / creator-monetization account is only ever shown when PROVEN
+        # theirs (it reached `verified` above via a backlink or cross-reference).
+        # A same-handle one that didn't prove out is dropped here, never floated as
+        # an unverified "maybe", so the tool can't falsely tie a namesake to it.
+        if _is_adult_host(_host_of(url)):
+            continue
+        key = _dedupe_key(url)
         if key in seen or key in wseen:
             continue
         wseen.add(key)
@@ -1184,13 +1686,19 @@ def resolve_pivots(data, session=None):
         web.append((label, url, note))
     web.sort(key=lambda row: row[2] == "")   # photo-matched leads first
 
-    # A blank / solid-color / near-empty avatar makes a reverse image search useless,
-    # so drop the by-face finders for it (the handle search and Wayback still stand).
-    # subject_hash is None when we couldn't read the avatar, in which case we leave
-    # the finders alone rather than hide them on a guess.
-    if subject_hash is not None and bin(subject_hash).count("1") < 8:
-        blank_face = {"Yandex (by face)", "Google Lens"}
-        finders = [(l, u) for l, u in finders if l not in blank_face]
+    # Tune the avatar finders to what the picture actually is. A blank / solid-color
+    # avatar is useless to either engine, so both go. A flat logo or graphic is no good
+    # for a FACE match, so Yandex (the face one) goes, but Google Lens stays since it's
+    # the one that's good at logos, products, and places. A real photograph keeps both.
+    # When the avatar can't be read at all, nothing is hidden on a guess.
+    if subject_hash is not None:
+        drop = set()
+        if _is_flat_image(av_bytes):                             # blank / solid colour
+            drop = {"Yandex (reverse image)", "Google Lens"}
+        elif _looks_photographic(av_bytes) is False:             # a flat logo / graphic
+            drop = {"Yandex (reverse image)"}
+        if drop:
+            finders = [(l, u) for l, u in finders if l not in drop]
 
     return finders, shared[:18], web[:16]
 
@@ -1237,9 +1745,14 @@ def probe_pivots(pivots, session=None):
                 if snap.get("url"):
                     return (label, snap["url"], "exists")
                 return (label, url, "missing")
+            if label == "ID search":
+                # Offer the stable-id search only when the id is actually indexed.
+                m = re.search(r"q=tiktok\+(\d+)", url)
+                uid = m.group(1) if m else None
+                return (label, url, "exists" if _stable_id_indexed(uid, sess) else "missing")
             # GET with the body streamed (never read) is more reliable across
             # these sites than HEAD, which some answer wrongly or reject.
-            r = sess.get(url, timeout=6, allow_redirects=True, stream=True)
+            r = _get_no_saved_login(sess, url, timeout=6)
             code = r.status_code
             r.close()
             if code == 200:
@@ -1358,6 +1871,13 @@ def print_pivots_plain(data, session=None):
     print(Fore.CYAN + "    🧭 OSINT pivots  " + Fore.WHITE + "(checking…)")
     finders, shared, web = resolve_pivots(data, session=session)
 
+    anchor = identity_anchor(data)
+    if anchor:
+        print(Fore.CYAN + "\n    Account fingerprint  "
+              + Fore.WHITE + "(permanent, survives @handle changes)")
+        for label, val in anchor:
+            print(Fore.WHITE + f"       {label:<22} {str(val).translate(_CTRL_BYTES)}")
+
     def show(group):
         for i, row in enumerate(group):
             label, url = row[0], row[1]
@@ -1376,8 +1896,12 @@ def print_pivots_plain(data, session=None):
         show(web)
     elif data.get("username"):
         print(Fore.YELLOW + "\n    Same username elsewhere")
-        print(Fore.WHITE + "       checked the major platforms and a web search, "
-                          "nothing else found under this handle")
+        if handle_checks_skipped(data["username"]):
+            print(Fore.WHITE + "       not checked: this handle is a common site word, "
+                              "so the automatic username checks are skipped")
+        else:
+            print(Fore.WHITE + "       checked the major platforms and a web search, "
+                              "nothing else found under this handle")
     if finders:
         print(Fore.CYAN + "\n    Verify it's really them  "
               + Fore.WHITE + "(searches you run yourself, not auto-results)")
@@ -1452,7 +1976,7 @@ def save_reports(results, prefix):
                 f.write(f"  Likes          : {_count(d.get('likes'))}\n")
                 f.write(f"  Videos         : {_count(d.get('videos'))}\n")
                 f.write(f"  Bio            : {d.get('bio')}\n")
-                f.write(f"  User ID        : {d.get('user_id')}\n")
+                f.write(f"  User ID        : {_clean(d.get('user_id'))}\n")
             elif d.get("type") == "video":
                 f.write(f"  Video uploaded : {d.get('uploaded')}\n")
                 f.write(f"  (video id {d.get('video_id')})\n")

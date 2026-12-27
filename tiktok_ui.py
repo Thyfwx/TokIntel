@@ -32,8 +32,8 @@ from rich import box
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tiktok_created import (  # noqa: E402
     lookup, new_session, save_reports, osint_pivots, integrity_flags,
-    resolve_pivots, human_age, limited_lines,
-    use_browser_session, _session_configured,
+    resolve_pivots, identity_anchor, human_age, limited_lines,
+    use_browser_session, _session_configured, handle_checks_skipped,
 )
 
 console = Console()
@@ -184,6 +184,19 @@ def render_pivots(data):
     # same-handle profiles a web search of the handle turned up, then the tools to
     # verify identity yourself.
     blocks = []
+
+    # The permanent fingerprint leads: the immutable id / secUid and any rename
+    # date, the one thing that survives an @handle change.
+    anchor = identity_anchor(data)
+    if anchor:
+        atbl = Table.grid(padding=(0, 2))
+        atbl.add_column(justify="right", style=TIKTOK_CYAN, no_wrap=True)
+        atbl.add_column(overflow="fold")
+        for label, val in anchor:
+            atbl.add_row(label, Text(str(val).translate(_CTRL_BYTES)))
+        blocks.extend([Text("Account fingerprint  ·  permanent, survives @handle changes",
+                            style="cyan"), atbl])
+
     def section(title, items, style="dim"):
         if not items:
             return
@@ -198,8 +211,12 @@ def render_pivots(data):
         if blocks:
             blocks.append(Text(""))
         blocks.append(Text("Same username elsewhere", style="yellow"))
-        blocks.append(Text("  checked the major platforms and a web search, "
-                           "nothing else found under this handle", style="dim"))
+        if handle_checks_skipped(data["username"]):
+            blocks.append(Text("  not checked: this handle is a common site word, "
+                               "so the automatic username checks are skipped", style="dim"))
+        else:
+            blocks.append(Text("  checked the major platforms and a web search, "
+                               "nothing else found under this handle", style="dim"))
     section("Verify it's really them  ·  searches you run, not auto-results", finders, style="dim")
 
     console.print(Panel(Group(*blocks), title="[bold]🧭 OSINT pivots[/]",
