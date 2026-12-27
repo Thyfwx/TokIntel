@@ -65,7 +65,9 @@ def check_patch(patch: str) -> list[str]:
     # and the file's first hunk. Inside a hunk, an added line that starts with
     # "++ " shows as "+++ " and must still be checked.
     in_header = False
-    for line in patch.splitlines():
+    # Split on newlines only: splitlines() also breaks on form feeds and Unicode
+    # line separators, which would hide the rest of an added line from the check.
+    for line in patch.split("\n"):
         if line.startswith("diff --git "):
             in_header = True
             name = None
@@ -91,15 +93,25 @@ def check_patch(patch: str) -> list[str]:
 
 def check_commits(records: str) -> list[str]:
     findings = []
-    for record in records.split("\0\0"):
-        fields = record.lstrip("\n").split("\0", 5)
-        if len(fields) != 6:
-            continue
-        sha, author, author_email, committer, committer_email, message = fields
+    # Each record is six NUL-separated fields and an empty seventh. A commit
+    # message can't hold a NUL, so the fields line up even when one is empty.
+    fields = records.split("\0")
+    if fields and fields[-1].strip() == "":
+        fields.pop()
+    for start in range(0, len(fields), 7):
+        record = fields[start:start + 7]
+        if len(record) < 6:
+            findings.append("commit records: unreadable git log output")
+            break
+        sha, author, author_email, committer, committer_email, message = record[:6]
+        sha = sha.lstrip("\n")
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            findings.append("commit records: unreadable git log output")
+            break
         identities = (author, author_email, committer, committer_email)
         if any(IDENTITY.search(value) for value in identities):
             findings.append(f"commit {sha[:12]}: AI author or committer identity")
-        if any(ATTRIBUTION.search(line) for line in message.splitlines()):
+        if any(ATTRIBUTION.search(line) for line in message.split("\n")):
             findings.append(f"commit {sha[:12]}: AI attribution in message")
     return findings
 
