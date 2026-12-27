@@ -407,7 +407,8 @@ class TestSameHandleChecks(unittest.TestCase):
         self.assertEqual(sorted(hits), [("GitHub", "https://github.com/somebody"),
                                         ("Rumble", "https://rumble.com/user/somebody")])
         self.assertNotIn("https://github.com/somebody", net.urls)
-        self.assertEqual(len(net.urls), len(tk._PROBE_PLATFORMS))
+        # One request per site, plus one made up name for each site that said yes.
+        self.assertEqual(len(net.urls), len(tk._PROBE_PLATFORMS) + 2)
 
     def test_api_check_that_ends_at_another_record_does_not_count(self):
         ask = "https://api.github.com/users/oldname"
@@ -541,7 +542,9 @@ class TestSameHandleChecks(unittest.TestCase):
     def test_a_page_packed_with_near_misses_is_checked_quickly(self):
         import time
         cand = [("GitHub", "https://github.com/alice")]
-        page = ("a" * 1000 + " " + ".:tiktok.com/@x " * 60) * 250      # about half a megabyte
+        # Every match names alice, so each one reaches the look back before the colon.
+        page = ("a" * 1000 + " " + ".:tiktok.com/@alice " * 60) * 200  # about half a megabyte
+        self.addCleanup(setattr, tk, "_fetch_public_html", tk._fetch_public_html)
         tk._fetch_public_html = lambda u, _s: (u, page)
         start = time.monotonic()
         verified, _, _ = tk._verify_same_handle(cand, "alice", anchors=set(), session=_Net())
@@ -585,6 +588,7 @@ class TestSameHandleChecks(unittest.TestCase):
                      '<a href="https://example.org/foo:tiktok.com/@alice">x</a>',
                      'see example.org/go:https://tiktok.com/@alice',
                      'x.y:tiktok.com/@alice', '<a href="/go:tiktok.com/@alice">x</a>',
+                     'go/:tiktok.com/@alice', 'https://intranet/x:tiktok.com/@alice',
                      'https://example.org/' + 'a' * 250 + ':tiktok.com/@alice',
                      'b' * 3000 + ':tiktok.com/@alice',
                      '<a href="https://example.org/?href=https://tiktok.com/@alice">x</a>',
@@ -763,6 +767,61 @@ class TestAvatarFinders(unittest.TestCase):
 
 
 class TestNoSavedLoginOnChecks(unittest.TestCase):
+    def test_the_two_search_requests_send_no_saved_login(self):
+        net = _Net(default=200)
+        tk._stable_id_indexed("6812345678901234567", net)
+        tk._search_handle_accounts("alice", net)
+        self.assertEqual(len(net.urls), 2)
+        self.assertEqual(net.auths, [tk._no_auth, tk._no_auth])
+
+    def test_a_search_reply_that_breaks_off_counts_as_no_result(self):
+        closed = []
+
+        class Broken(_Resp):
+            @property
+            def text(self):
+                raise OSError("the reply broke off part way")
+
+            def close(self):
+                closed.append(True)
+
+        class Sess:
+            def get(self, url, **kwargs):
+                return Broken(200)
+
+        self.assertFalse(tk._stable_id_indexed("6812345678901234567", Sess()))
+        self.assertEqual(closed, [True])
+
+    def test_a_site_that_says_yes_to_every_name_is_left_out(self):
+        class Sess:
+            def get(self, url, **kwargs):
+                real = url in ("https://www.flickr.com/people/alice", "https://pastebin.com/u/alice")
+                r = _Resp(200 if real or "flickr.com" in url else 404)
+                r.url = url
+                return r
+
+        self.assertEqual(tk._same_handle_probes("alice", Sess()),
+                         [("Pastebin", "https://pastebin.com/u/alice")])
+
+    def test_a_yes_is_dropped_when_the_made_up_name_check_gets_no_clear_no(self):
+        def sess(control_answer):
+            class Sess:
+                def get(self, url, **kwargs):
+                    if "pastebin.com" in url and not url.endswith("/alice"):
+                        if control_answer is None:
+                            raise OSError("timed out")
+                        r = _Resp(control_answer)
+                    else:
+                        r = _Resp(200 if url == "https://pastebin.com/u/alice" else 404)
+                    r.url = url
+                    return r
+            return Sess()
+
+        hit = [("Pastebin", "https://pastebin.com/u/alice")]
+        self.assertEqual(tk._same_handle_probes("alice", sess(404)), hit)
+        for unclear in (None, 406, 403, 429, 200):
+            self.assertEqual(tk._same_handle_probes("alice", sess(unclear)), [], unclear)
+
     def chain(self, redirects):
         class Sess:
             def __init__(self):
@@ -777,12 +836,12 @@ class TestNoSavedLoginOnChecks(unittest.TestCase):
         sess = Sess()
         return tk._get_no_saved_login(sess, "https://site.example/a", timeout=1), sess.n
 
-    def test_a_longer_redirect_chain_is_followed_and_a_loop_ends(self):
+    def test_a_longer_redirect_chain_is_followed_and_an_endless_one_ends(self):
         r, asked = self.chain(6)
         self.assertEqual((r.status_code, asked), (200, 7))
         r, asked = self.chain(10)
         self.assertEqual((r.status_code, asked), (200, 11))
-        r, asked = self.chain(1000)                 # a loop: gives up, no match
+        r, asked = self.chain(1000)                 # far past the limit: gives up, no match
         self.assertEqual((r.status_code, asked), (302, 11))
 
     def test_a_redirected_check_never_carries_a_saved_login(self):

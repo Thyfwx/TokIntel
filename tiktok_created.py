@@ -491,13 +491,17 @@ def _stable_id_indexed(uid, session=None):
     uid = str(uid)
     sess = session or new_session()
     try:
-        r = sess.get("https://html.duckduckgo.com/html/", params={"q": f"tiktok {uid}"},
-                     timeout=10, headers={"User-Agent": UA})
-    except Exception:
+        r = _get_no_saved_login(sess, "https://html.duckduckgo.com/html/", 10,
+                                params={"q": f"tiktok {uid}"}, headers={"User-Agent": UA})
+        try:
+            code, body = r.status_code, (r.text if r.status_code == 200 else "")
+        finally:
+            r.close()
+    except Exception:                        # includes a reply that breaks off part way
         return False
-    if r.status_code != 200:                 # a throttle or error page proves nothing
+    if code != 200:                          # a throttle or error page proves nothing
         return False
-    for raw in re.findall(r"uddg=([^&\"']+)", r.text):
+    for raw in re.findall(r"uddg=([^&\"']+)", body):
         url = unquote(raw)
         host = _host_of(url)
         # A page that genuinely indexes THIS account carries the numeric id in its
@@ -1079,9 +1083,13 @@ def _search_handle_accounts(username, session=None):
         found.append((_label_for_link(url), url))
 
     try:
-        r = sess.get("https://html.duckduckgo.com/html/", params={"q": f'"{username}"'},
-                     timeout=10, headers={"User-Agent": UA})
-        for raw in re.findall(r"uddg=([^&\"']+)", r.text):
+        r = _get_no_saved_login(sess, "https://html.duckduckgo.com/html/", 10,
+                                params={"q": f'"{username}"'}, headers={"User-Agent": UA})
+        try:
+            body = r.text
+        finally:
+            r.close()
+        for raw in re.findall(r"uddg=([^&\"']+)", body):
             consider(unquote(raw))
     except Exception:
         pass
@@ -1115,7 +1123,6 @@ _PROBE_PLATFORMS = [
     ("Roblox",      "https://www.roblox.com/user.aspx?username={}"),
     ("Linktree",    "https://linktr.ee/{}"),
     ("Behance",     "https://www.behance.net/{}"),
-    ("Last.fm",     "https://www.last.fm/user/{}"),
     ("Chess.com",   "https://api.chess.com/pub/player/{}", "https://www.chess.com/member/{}"),
     ("Pastebin",    "https://pastebin.com/u/{}"),
     ("Flickr",      "https://www.flickr.com/people/{}"),
@@ -1154,14 +1161,19 @@ _RESERVED_HANDLES = {
 }
 
 
-def _get_no_saved_login(sess, url, timeout, hops=10):
+def _get_no_saved_login(sess, url, timeout, hops=10, params=None, headers=None):
     """GET that follows redirects by hand and returns the last response. The HTTP
     library looks the host up in the user's ~/.netrc again on every redirect it
     follows itself, so `auth=_no_auth` on the first request alone is not enough;
     here it is passed on each hop, and no saved login goes to any of them."""
     cur, r = url, None
+    extra = {"headers": headers} if headers else {}
+    if params:                               # the query belongs to the first address only
+        extra["params"] = params
     for _ in range(hops + 1):
-        r = sess.get(cur, timeout=timeout, allow_redirects=False, stream=True, auth=_no_auth)
+        r = sess.get(cur, timeout=timeout, allow_redirects=False, stream=True, auth=_no_auth,
+                     **extra)
+        extra.pop("params", None)
         loc = None
         if r.status_code in (301, 302, 303, 307, 308):
             loc = (getattr(r, "headers", None) or {}).get("Location")
@@ -1188,11 +1200,15 @@ def _same_handle_probes(username, session=None):
     if not username or username.lower() in _RESERVED_HANDLES:
         return []
     sess = session or new_session()
-    u = quote(username, safe="")
+
     # Each candidate is (label, url-to-check, url-to-show); the shown URL defaults to
     # the checked one unless the entry gives a separate display URL (the API case).
-    cands = [(e[0], e[1].format(u), (e[2] if len(e) > 2 else e[1]).format(u))
-             for e in _PROBE_PLATFORMS]
+    def cands_for(name):
+        u = quote(name, safe="")
+        return [(e[0], e[1].format(u), (e[2] if len(e) > 2 else e[1]).format(u))
+                for e in _PROBE_PLATFORMS]
+
+    cands = cands_for(username)
 
     def check(item):
         label, check_url, disp_url = item
@@ -1217,12 +1233,33 @@ def _same_handle_probes(username, session=None):
         except Exception:
             return None
 
+    def says_no(item):
+        try:
+            r = _get_no_saved_login(sess, item[1], timeout=8)
+            code = r.status_code
+            r.close()
+            return item[0], code in (404, 410)
+        except Exception:
+            return item[0], False
+
     # Cap the concurrency so the probes go in a few small waves rather than one big
     # burst. Firing all of them at once made a real account occasionally time out and
     # vanish from one run to the next; a real 200 still confirms it, but the smaller
     # bursts keep a genuine account from being missed on a fluke.
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(cands))) as ex:
-        return [r for r in ex.map(check, cands) if r]
+        hits = [r for r in ex.map(check, cands) if r]
+        if not hits:
+            return []
+        # A site can start answering 200 for every name (a bot check page, a soft
+        # "not found"), sometimes only now and then. Ask each site that said yes about
+        # a name nobody has. Its yes is kept only when it clearly says no to that one;
+        # a yes, an error or no answer means its word cannot be trusted today.
+        # The name is kept short enough to be a valid username everywhere.
+        junk = "zq" + "".join(random.choices(string.ascii_lowercase + string.digits, k=13))
+        said_yes = {label for label, _ in hits}
+        control = [c for c in cands_for(junk) if c[0] in said_yes]
+        honest = {label for label, ok in ex.map(says_no, control) if ok}
+        return [h for h in hits if h[0] in honest]
 
 
 # Photo-match: an optional, automated identity check. If a same-handle candidate's
@@ -1493,7 +1530,7 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
             # "TikTok:tiktok.com/@name" follows a plain label and counts. After a
             # colon inside another address (example.org/foo:tiktok.com/@name) it
             # does not: the word before the colon then holds a dot (a host name) or
-            # starts with a slash (a path on the page's own site).
+            # a scheme, or starts or ends with a slash (a path).
             i = m.start()
             if i == 0 or text[i - 1] != ":":
                 return True
@@ -1503,7 +1540,8 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
             word = re.match(r"[^\s\"'<>()\[\]{}]*", before[::-1]).group(0)[::-1]
             if len(word) == len(before) and i > 2048:
                 return False                 # no word start in sight: not a plain label
-            return "." not in word and not word.startswith("/")
+            return ("." not in word and "://" not in word
+                    and not word.startswith("/") and not word.endswith("/"))
 
         proven = any(m.group(1).lower() in ("", "www.", "m.")
                      and m.group(2).lower().rstrip(".") == username.lower().rstrip(".")
@@ -1556,7 +1594,7 @@ def resolve_pivots(data, session=None):
                 the two together), plus the accounts that page lists.
       web     : the same handle found ELSEWHERE but NOT proven - a direct check on
                 the platforms that reliably 404 for fakes (GitHub, YouTube, Snapchat,
-                SoundCloud, Patreon, Tumblr, Roblox, Linktree, Behance, Last.fm,
+                SoundCloud, Patreon, Tumblr, Roblox, Linktree, Behance,
                 Chess.com, Pastebin, Flickr) plus a keyless web search of the handle.
                 A distinctive handle is almost certainly them, a common one may be a
                 namesake, so it is labelled to verify with the photo.
