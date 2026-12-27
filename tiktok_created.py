@@ -40,7 +40,7 @@ try:
 except ImportError:
     readline = None  # Windows without pyreadline; basic input still works
 from datetime import datetime, UTC
-from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
 
 import requests
 
@@ -101,7 +101,10 @@ def human_age(created_unix):
 # account can't smuggle OSC/CSI sequences (e.g. an OSC 52 clipboard write) into
 # the investigator's terminal or saved report. The Rich UI escapes markup on top
 # of this; the CLI and the report writer rely on it directly.
-_CTRL_BYTES = {**{i: None for i in range(0x20)}, 0x7f: None}
+# Both the 7-bit C0 controls (0x00-0x1F, 0x7F) and the 8-bit C1 range (0x80-0x9F,
+# which includes an 8-bit CSI and OSC), so neither form of escape can slip through.
+_CTRL_BYTES = {**{i: None for i in range(0x20)}, 0x7f: None,
+               **{i: None for i in range(0x80, 0xA0)}}
 
 
 def _clean(value):
@@ -487,7 +490,9 @@ def _label_for_link(url):
     for h, name in _HOST_LABEL.items():
         if host == h or host.endswith("." + h):
             return name
-    return host or "link"
+    # The host comes from a page the looked-up account controls, so strip control
+    # bytes before it is ever shown as a label.
+    return _clean(host) or "link"
 
 
 def _safe_resolve(hostname):
@@ -513,12 +518,72 @@ def _safe_resolve(hostname):
             addr = ipaddress.ip_address(ip)
         except ValueError:
             return None
-        if (addr.is_private or addr.is_loopback or addr.is_link_local or
-                addr.is_reserved or addr.is_multicast or addr.is_unspecified):
+        if (not addr.is_global or addr.is_reserved or addr.is_multicast
+                or getattr(addr, "is_site_local", False)
+                or getattr(addr, "sixtofour", None)):   # 6to4 can wrap an internal IPv4
+            # is_global rejects the common non-routable classes in one check:
+            # private (RFC1918), loopback, link-local (incl. the 169.254.169.254
+            # cloud-metadata address), carrier-grade NAT / shared 100.64.0.0/10
+            # (which also holds some cloud metadata addresses), and unspecified.
+            # is_reserved, is_multicast, and is_site_local are OR'd back in because
+            # Python still marks all three is_global: multicast (class-D / ff00::/8),
+            # IETF-reserved blocks like the NAT64 well-known prefix 64:ff9b::/96
+            # (which can embed an internal IPv4 address), and deprecated IPv6
+            # site-local fec0::/10. is_site_local is IPv6-only, so getattr-guard it.
+            # Only a globally routable public unicast address is ever fetched.
             return None
         if chosen is None:
             chosen = ip
     return chosen
+
+
+def _no_auth(request):
+    """Passed as `auth=` on fetches of a link from a looked-up profile. Without an
+    explicit auth, the HTTP library would look the host up in the user's ~/.netrc
+    and send a matching (or `default`) login to a host the profile chose."""
+    return request
+
+
+def _ascii_host_url(url):
+    """Rewrite an https URL so its host is plain ASCII, returning (url, host), or
+    (None, None) if it isn't https or the host can't be encoded.
+
+    An internationalized (IDN) host is resolved by the HTTP stack in its punycode
+    form, not the Unicode form in the link. Converting it once, here, means the
+    address check, the DNS pin, and the request all use the very same name, so the
+    pin can't be sidestepped by a host that is spelled two ways. Any userinfo in
+    the link is dropped, and the fetchers pass `auth=_no_auth`, so no credentials
+    are ever sent to a fetched host."""
+    try:
+        p = urlparse(url)
+        host = p.hostname
+        if p.scheme.lower() != "https" or not host:
+            return None, None
+        # A bracketed host, or one with a colon, has to be an IPv6 literal.
+        if ":" in host or "[" in p.netloc.rpartition("@")[2]:
+            # Must be a real address, with no zone id (a public one has none).
+            if "%" in host or ipaddress.ip_address(host).version != 6:
+                return None, None
+            netloc = f"[{host}]"
+        else:
+            if not host.isascii():
+                try:
+                    import idna
+                    host = idna.encode(host, uts46=True).decode("ascii")
+                except ImportError:
+                    host = host.encode("idna").decode("ascii")
+            host = host.lower()
+            # Plain hostname characters only. URL parsers disagree about where a
+            # host ends when it holds anything else (a backslash, for one), and
+            # the name that is checked must be the name that is connected to.
+            if not re.fullmatch(r"[a-z0-9._-]+", host) or not host.strip("."):
+                return None, None
+            netloc = host
+        if p.port is not None:
+            netloc += f":{p.port}"
+        return urlunparse(p._replace(netloc=netloc)), host
+    except Exception:
+        return None, None
 
 
 _DNS_PIN_LOCK = threading.Lock()
@@ -539,8 +604,23 @@ def _pinned_dns(hostname, ip):
     with _DNS_PIN_LOCK:
         real = socket.getaddrinfo
 
+        target = hostname.lower().rstrip(".")
+
         def pinned(host, *args, **kwargs):
-            return real(ip if host == hostname else host, *args, **kwargs)
+            # Pin only the one host we just vetted. Any other lookup made inside
+            # this window (a configured proxy, for example) resolves normally, so
+            # it can never be pointed at the fetched host's address. Callers pass
+            # the ASCII form from _ascii_host_url, which is the exact name the
+            # HTTP stack resolves, so an internationalized (IDN) host matches here
+            # too; compare case-insensitively and ignore a trailing dot.
+            try:
+                name = (bytes(host).decode("ascii")
+                        if isinstance(host, (bytes, bytearray, memoryview)) else host)
+            except UnicodeDecodeError:
+                name = None
+            same = (bool(target) and isinstance(name, str)
+                    and name.lower().rstrip(".") == target)
+            return real(ip if same else host, *args, **kwargs)
 
         socket.getaddrinfo = pinned
         try:
@@ -637,15 +717,15 @@ def _fetch_public_html(url, session):
     and only text/html is read. Returns (final_url, html) or (None, None)."""
     cur = url
     for _ in range(3):
-        p = urlparse(cur)
-        ip = _safe_resolve(p.hostname)
-        if p.scheme.lower() != "https" or not ip:
+        cur, host = _ascii_host_url(cur)
+        ip = _safe_resolve(host) if host else None
+        if not ip:
             return None, None
         try:
             # Connect to the exact IP we just vetted, never a re-resolved one.
-            with _pinned_dns(p.hostname, ip):
+            with _pinned_dns(host, ip):
                 r = session.get(cur, timeout=6, allow_redirects=False, stream=True,
-                                headers={"Accept": "text/html"})
+                                headers={"Accept": "text/html"}, auth=_no_auth)
                 if r.status_code in (301, 302, 303, 307, 308):
                     loc = r.headers.get("Location", "")
                     r.close()
@@ -911,13 +991,14 @@ def _fetch_image_bytes(url, session):
         return None
     cur = url
     for _ in range(3):
-        p = urlparse(cur)
-        ip = _safe_resolve(p.hostname)
-        if p.scheme.lower() != "https" or not ip:
+        cur, host = _ascii_host_url(cur)
+        ip = _safe_resolve(host) if host else None
+        if not ip:
             return None
         try:
-            with _pinned_dns(p.hostname, ip):
-                r = session.get(cur, timeout=6, stream=True, allow_redirects=False)
+            with _pinned_dns(host, ip):
+                r = session.get(cur, timeout=6, stream=True, allow_redirects=False,
+                                auth=_no_auth)
                 if r.status_code in (301, 302, 303, 307, 308):
                     loc = r.headers.get("Location", "")
                     r.close()

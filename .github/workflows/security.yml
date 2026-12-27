@@ -31,8 +31,38 @@ jobs:
         run: python -m py_compile tiktok_created.py tiktok_ui.py
 
       - name: Audit pinned dependencies for known CVEs
+        # Runs even when the byte-compile fails, so a sweep is never skipped.
+        if: ${{ !cancelled() }}
         run: |
           python -m pip install --upgrade pip pip-audit
+          # Both files are always checked; the step fails if either has a finding.
+          status=0
           # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 ImageMath overflow, no fixed version yet.
           # TokIntel only uses PIL.Image, never ImageMath. Remove this ignore once a fixed Pillow ships.
-          pip-audit -r requirements.txt --strict --ignore-vuln CVE-2026-137940
+          pip-audit -r requirements.txt --strict --ignore-vuln CVE-2026-137940 || status=1
+          pip-audit -r requirements-test.txt --strict --require-hashes --disable-pip || status=1
+          exit "$status"
+
+  tests:
+    # A separate job on its own fresh runner: the tests run the checked-out
+    # code, so they never share a Python environment or working copy with the
+    # audit above, and nothing they do can change what the audit reports.
+    name: offline tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # the tests need no git token
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        # Only what the tests import, from a hashed lock: prebuilt wheels only (no
+        # package setup script runs), and pip refuses any file whose hash differs.
+        run: |
+          python -m pip install --only-binary :all: --require-hashes -r requirements-test.txt
+
+      - name: Run the offline test suite
+        run: python -m unittest test_tokintel -v

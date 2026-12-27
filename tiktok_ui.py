@@ -58,8 +58,9 @@ def num(x):
 # its profile text is untrusted. Rich interprets [..] markup in plain strings,
 # which would let a crafted nickname / bio / link inject styling, a spoofed
 # clickable [link=...], or terminal escapes (e.g. an OSC 52 clipboard write).
-# These mirror the CLI's _osc8 / _CTRL_BYTES defense for the Rich UI.
-_CTRL_BYTES = {**{i: None for i in range(0x20)}, 0x7f: None}
+# These mirror the CLI's _clean / _CTRL_BYTES defense for the Rich UI.
+_CTRL_BYTES = {**{i: None for i in range(0x20)}, 0x7f: None,
+               **{i: None for i in range(0x80, 0xA0)}}
 
 
 def _safe(value):
