@@ -30,17 +30,8 @@ jobs:
       - name: Byte-compile the sources
         run: python -m py_compile tiktok_created.py tiktok_ui.py
 
-      - name: Install test dependencies
-        # Only what the tests import, from a hashed lock: prebuilt wheels only (no
-        # package setup script runs), and pip refuses any file whose hash differs.
-        run: |
-          python -m pip install --only-binary :all: --require-hashes -r requirements-test.txt
-
-      - name: Run the offline test suite
-        run: python -m unittest test_tokintel -v
-
       - name: Audit pinned dependencies for known CVEs
-        # Runs even when the install or test step fails, so a sweep is never skipped.
+        # Runs even when the byte-compile fails, so a sweep is never skipped.
         if: ${{ !cancelled() }}
         run: |
           python -m pip install --upgrade pip pip-audit
@@ -51,3 +42,25 @@ jobs:
           pip-audit -r requirements.txt --strict --ignore-vuln CVE-2026-137940 || status=1
           pip-audit -r requirements-test.txt --strict --require-hashes --disable-pip || status=1
           exit "$status"
+
+  tests:
+    # A separate job on its own fresh runner: the tests run the checked-out
+    # code, so they never share a Python environment or working copy with the
+    # audit above, and nothing they do can change what the audit reports.
+    name: offline tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        # Only what the tests import, from a hashed lock: prebuilt wheels only (no
+        # package setup script runs), and pip refuses any file whose hash differs.
+        run: |
+          python -m pip install --only-binary :all: --require-hashes -r requirements-test.txt
+
+      - name: Run the offline test suite
+        run: python -m unittest test_tokintel -v
