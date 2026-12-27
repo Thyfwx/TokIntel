@@ -1154,7 +1154,7 @@ _RESERVED_HANDLES = {
 }
 
 
-def _get_no_saved_login(sess, url, timeout, hops=4):
+def _get_no_saved_login(sess, url, timeout, hops=10):
     """GET that follows redirects by hand and returns the last response. The HTTP
     library looks the host up in the user's ~/.netrc again on every redirect it
     follows itself, so `auth=_no_auth` on the first request alone is not enough;
@@ -1488,8 +1488,26 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
         # those first so an address after one is read the same as in plain text.
         text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), page)
         text = re.sub(r"\\([nrt/])", lambda m: "/" if m.group(1) == "/" else " ", text)
+
+        def after_label(m):
+            # "TikTok:tiktok.com/@name" follows a plain label and counts. After a
+            # colon inside another address (example.org/foo:tiktok.com/@name) it
+            # does not: the word before the colon then holds a dot (a host name) or
+            # starts with a slash (a path on the page's own site).
+            i = m.start()
+            if i == 0 or text[i - 1] != ":":
+                return True
+            # Page text can hold a line break or space as an entity (&#10;, &nbsp;).
+            before = html.unescape(text[max(0, i - 2048):i - 1])
+            # Matched on the reversed text, so the scan runs once from the colon.
+            word = re.match(r"[^\s\"'<>()\[\]{}]*", before[::-1]).group(0)[::-1]
+            if len(word) == len(before) and i > 2048:
+                return False                 # no word start in sight: not a plain label
+            return "." not in word and not word.startswith("/")
+
         proven = any(m.group(1).lower() in ("", "www.", "m.")
                      and m.group(2).lower().rstrip(".") == username.lower().rstrip(".")
+                     and after_label(m)
                      for m in re.finditer(
                          # The host must start the address: after a scheme or a bare
                          # "//" that itself starts an address, or as plain text that is
@@ -1497,7 +1515,7 @@ def _verify_same_handle(candidates, username, anchors=None, subject_hash=None, s
                          # An unquoted attribute (href=https://...) is valid HTML too.
                          r"(?:(?:(?<![A-Za-z0-9._%~\-/=?&#@])|(?<=\s)[\w:.\-]+\s*=\s*)https?://"
                          r"|(?:(?<![A-Za-z0-9._%~\-/=?&#@:])|(?<=\s)[\w:.\-]+\s*=\s*)//"
-                         r"|(?<![A-Za-z0-9._%~\-/=?&#@])(?<!/:))"
+                         r"|(?<![A-Za-z0-9._%~\-/=?&#@]))"
                          r"((?:[a-z0-9\-]+\.)*)tiktok\.com/@([\w.\-]+)",
                          text, re.I))
         if not proven:

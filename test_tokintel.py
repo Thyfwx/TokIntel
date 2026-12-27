@@ -538,6 +538,16 @@ class TestSameHandleChecks(unittest.TestCase):
                     "http://[bad"):
             self.assertEqual(key(url)[1], "", url)
 
+    def test_a_page_packed_with_near_misses_is_checked_quickly(self):
+        import time
+        cand = [("GitHub", "https://github.com/alice")]
+        page = ("a" * 1000 + " " + ".:tiktok.com/@x " * 60) * 250      # about half a megabyte
+        tk._fetch_public_html = lambda u, _s: (u, page)
+        start = time.monotonic()
+        verified, _, _ = tk._verify_same_handle(cand, "alice", anchors=set(), session=_Net())
+        self.assertEqual(verified, set())
+        self.assertLess(time.monotonic() - start, 10)
+
     def test_a_link_to_someone_elses_account_on_the_same_site_proves_nothing(self):
         mine = "https://hub.docker.com/u/alice"
         anchors = {tk._acct_key(mine)}
@@ -572,6 +582,11 @@ class TestSameHandleChecks(unittest.TestCase):
                      '<a href="https://example.org//tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/go/https://tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/:tiktok.com/@alice">x</a>',
+                     '<a href="https://example.org/foo:tiktok.com/@alice">x</a>',
+                     'see example.org/go:https://tiktok.com/@alice',
+                     'x.y:tiktok.com/@alice', '<a href="/go:tiktok.com/@alice">x</a>',
+                     'https://example.org/' + 'a' * 250 + ':tiktok.com/@alice',
+                     'b' * 3000 + ':tiktok.com/@alice',
                      '<a href="https://example.org/?href=https://tiktok.com/@alice">x</a>',
                      '<a href="https://example.org/?next=https://tiktok.com/@alice">x</a>',
                      r'{"url":"https:\/\/example.org\/\/tiktok.com\/@alice"}',
@@ -589,6 +604,9 @@ class TestSameHandleChecks(unittest.TestCase):
                      "<a href=https://www.tiktok.com/@alice>x</a>",
                      "<a class=l href=//www.tiktok.com/@alice>x</a>",
                      "<a href =https://www.tiktok.com/@alice>x</a>",
+                     "TikTok:https://www.tiktok.com/@alice", "My TikTok:tiktok.com/@alice",
+                     "IG/TikTok:tiktok.com/@alice",
+                     "Me.&#10;TikTok:tiktok.com/@alice", "v2.0&nbsp;TikTok:https://tiktok.com/@alice",
                      "<a href = //www.tiktok.com/@alice>x</a>",
                      "<meta property=x content=https://www.tiktok.com/@alice>",
                      "<a data-url=//www.tiktok.com/@alice>x</a>",
@@ -745,6 +763,28 @@ class TestAvatarFinders(unittest.TestCase):
 
 
 class TestNoSavedLoginOnChecks(unittest.TestCase):
+    def chain(self, redirects):
+        class Sess:
+            def __init__(self):
+                self.n = 0
+
+            def get(self, url, **kwargs):
+                self.n += 1
+                r = _Resp(302 if self.n <= redirects else 200)
+                r.url, r.headers = url, {"Location": f"/step{self.n}"}
+                return r
+
+        sess = Sess()
+        return tk._get_no_saved_login(sess, "https://site.example/a", timeout=1), sess.n
+
+    def test_a_longer_redirect_chain_is_followed_and_a_loop_ends(self):
+        r, asked = self.chain(6)
+        self.assertEqual((r.status_code, asked), (200, 7))
+        r, asked = self.chain(10)
+        self.assertEqual((r.status_code, asked), (200, 11))
+        r, asked = self.chain(1000)                 # a loop: gives up, no match
+        self.assertEqual((r.status_code, asked), (302, 11))
+
     def test_a_redirected_check_never_carries_a_saved_login(self):
         import io
         import tempfile
